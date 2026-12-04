@@ -128,8 +128,8 @@ static void VCamTryInstallVolumeHoldHooks(void) {
     @autoreleasepool {
         NSLog(@"[VCam] SpringBoard menu tweak loaded");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
-            VCamTryInstallVolumeHoldHooks();
             [VCamMenuPresenter installOverlay];
+            VCamTryInstallVolumeHoldHooks();
         });
     }
 }

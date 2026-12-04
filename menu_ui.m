@@ -73,6 +73,7 @@ static __weak UIWindow *sPreviousKeyWindow = nil;
 static BOOL sMenuVisible = NO;
 static BOOL sPendingMenuPresentation = NO;
 static NSUInteger sOverlayInstallAttempts = 0;
+static BOOL sOverlayRetryScheduled = NO;
 static NSString * const VCamMoveStepKey = @"MoveStep";
 static NSString * const VCamZoomStepKey = @"ZoomStep";
 static const CGFloat VCamMoveSteps[] = {0.005, 0.01, 0.02, 0.05, 0.10};
@@ -371,7 +372,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIButton *copyDiagnostics = VCamMakeButton(@"复制日志", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(copyDiagnostics));
     [_logsContainer addArrangedSubview:copyDiagnostics];
 
-    UILabel *footer = VCamMakeLabel(@"长按音量加键或音量减键 3 秒，即可打开或关闭 VCam。",
+    UILabel *footer = VCamMakeLabel(@"点右侧 VCam 按钮打开菜单，长按按钮打开快捷控件。也可长按任一音量键 3 秒切换菜单。",
                                     [UIFont systemFontOfSize:12], [UIColor colorWithWhite:1 alpha:0.60]);
     [stack addArrangedSubview:footer];
 
@@ -406,9 +407,11 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
 - (void)setupFloatingControl {
     _floatingControl = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_floatingControl setImage:[UIImage systemImageNamed:@"slider.horizontal.3"] forState:UIControlStateNormal];
-    _floatingControl.tintColor = UIColor.whiteColor;
-    _floatingControl.accessibilityLabel = @"打开画面控件";
+    [_floatingControl setTitle:@"VCam" forState:UIControlStateNormal];
+    [_floatingControl setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    _floatingControl.titleLabel.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
+    _floatingControl.accessibilityLabel = @"打开 VCam 菜单";
+    _floatingControl.accessibilityHint = @"长按打开快捷控件";
     _floatingControl.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
     _floatingControl.layer.cornerRadius = 19.0;
     _floatingControl.layer.borderWidth = 1;
@@ -420,14 +423,14 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _floatingControl.frame = CGRectMake(UIScreen.mainScreen.bounds.size.width - 52.0,
                                         UIScreen.mainScreen.bounds.size.height * 0.68,
                                         38.0, 38.0);
-    // Keep the floating Control button hidden after startup. Users can show it
-    // explicitly from the main VCam menu using the Show Control button.
-    _floatingControl.hidden = YES;
-    [_floatingControl addTarget:self action:@selector(toggleFloatingPanel) forControlEvents:UIControlEventTouchUpInside];
-    UILongPressGestureRecognizer *openMenuPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(openMainMenuFromControl:)];
-    openMenuPress.minimumPressDuration = 0.65;
-    openMenuPress.cancelsTouchesInView = YES;
-    [_floatingControl addGestureRecognizer:openMenuPress];
+    // Make the touch entry available before any hardware gesture has fired.
+    _floatingControl.hidden = NO;
+    [_floatingControl addTarget:self action:@selector(openMainMenuFromControl) forControlEvents:UIControlEventTouchUpInside];
+    UILongPressGestureRecognizer *quickControlsPress = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(openQuickControlsFromControl:)];
+    quickControlsPress.minimumPressDuration = 0.65;
+    quickControlsPress.cancelsTouchesInView = YES;
+    [_floatingControl addGestureRecognizer:quickControlsPress];
     [self.view addSubview:_floatingControl];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFloatingControl:)];
@@ -527,10 +530,13 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _floatingPanel.frame = CGRectMake(x, y, panelWidth, panelHeight);
 }
 
-- (void)openMainMenuFromControl:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state == UIGestureRecognizerStateBegan) {
-        [VCamMenuPresenter showMenu];
-    }
+- (void)openMainMenuFromControl {
+    _floatingPanel.hidden = YES;
+    [VCamMenuPresenter showMenu];
+}
+
+- (void)openQuickControlsFromControl:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) [self toggleFloatingPanel];
 }
 
 - (void)toggleFloatingPanel {
@@ -594,11 +600,6 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         _floatingControl.center = center;
         [self layoutFloatingPanel];
     }
-}
-
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    [self setMenuVisible:YES];
 }
 
 - (void)deviceOrientationDidChange:(NSNotification *)notification {
@@ -1112,33 +1113,50 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 }
 
 + (UIWindowScene *)springBoardWindowScene {
+    UIWindowScene *current = sOverlayWindow.windowScene;
+    if (current && current.activationState == UISceneActivationStateForegroundActive) return current;
+
+    UIWindowScene *preferred = nil;
     Class controllerClass = objc_getClass("SBUIController");
     if (controllerClass && [controllerClass respondsToSelector:sel_registerName("sharedInstance")]) {
         id controller = ((id (*)(id, SEL))objc_msgSend)(controllerClass, sel_registerName("sharedInstance"));
         if ([controller respondsToSelector:sel_registerName("windowScene")]) {
-            id springBoardScene = ((id (*)(id, SEL))objc_msgSend)(controller, sel_registerName("windowScene"));
-            if ([springBoardScene isKindOfClass:UIWindowScene.class]) return springBoardScene;
+            id scene = ((id (*)(id, SEL))objc_msgSend)(controller, sel_registerName("windowScene"));
+            if ([scene isKindOfClass:UIWindowScene.class]) preferred = scene;
         }
     }
+    if (preferred && preferred.activationState == UISceneActivationStateForegroundActive) return preferred;
 
     UIWindowScene *fallback = nil;
     for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
-        UIWindowScene *windowScene = (UIWindowScene *)candidate;
-        if (windowScene.activationState == UISceneActivationStateForegroundActive) return windowScene;
-        if (!fallback) fallback = windowScene;
+        UIWindowScene *scene = (UIWindowScene *)candidate;
+        if (scene.activationState == UISceneActivationStateForegroundActive) return scene;
+        if (!fallback || scene.activationState == UISceneActivationStateForegroundInactive) fallback = scene;
     }
-    return fallback;
+
+    return preferred ?: UIApplication.sharedApplication.keyWindow.windowScene ?: current ?: fallback;
 }
 
 + (BOOL)ensureOverlayWindow {
-    if (sOverlayWindow && sOverlayWindow.windowScene) return YES;
-
     UIWindowScene *scene = [self springBoardWindowScene];
     if (!scene) return NO;
+    CGRect bounds = scene.coordinateSpace.bounds;
+    if (CGRectIsEmpty(bounds)) return NO;
+
+    if (sOverlayWindow) {
+        if (sOverlayWindow.windowScene != scene) {
+            if (sOverlayWindow.isKeyWindow) [sOverlayWindow resignKeyWindow];
+            sPreviousKeyWindow = nil;
+            sOverlayWindow.windowScene = scene;
+            if (sMenuVisible) sPendingMenuPresentation = YES;
+        }
+        if (!CGRectEqualToRect(sOverlayWindow.frame, bounds)) sOverlayWindow.frame = bounds;
+        return YES;
+    }
 
     VCamOverlayWindow *window = [[VCamOverlayWindow alloc] initWithWindowScene:scene];
-    window.frame = scene.coordinateSpace.bounds;
+    window.frame = bounds;
     window.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     window.windowLevel = UIWindowLevelAlert - 1.0;
     window.backgroundColor = UIColor.clearColor;
@@ -1149,59 +1167,65 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     return YES;
 }
 
-+ (void)presentOverlayIfReady {
-    if (![self ensureOverlayWindow]) return;
-
++ (void)presentOverlay {
     VCamMenuViewController *controller = (VCamMenuViewController *)sOverlayWindow.rootViewController;
     (void)controller.view;
     sOverlayWindow.hidden = NO;
 
-    if (sPendingMenuPresentation) {
-        // Only take key-window status while the interactive VCam menu is open.
-        // Save SpringBoard's current key window so orientation and app-level
-        // event routing return to the original window when the menu closes.
-        UIWindowScene *scene = sOverlayWindow.windowScene;
-        for (UIWindow *candidate in scene.windows) {
+    // Installing or re-activating an overlay must not close an open menu.
+    if (!sPendingMenuPresentation) return;
+    sPendingMenuPresentation = NO;
+
+    if (!sOverlayWindow.isKeyWindow) {
+        for (UIWindow *candidate in sOverlayWindow.windowScene.windows) {
             if (candidate != sOverlayWindow && candidate.isKeyWindow) {
                 sPreviousKeyWindow = candidate;
                 break;
             }
         }
         [sOverlayWindow makeKeyAndVisible];
-        sOverlayWindow.hidden = NO;
     }
-
-    [controller setMenuVisible:sPendingMenuPresentation];
-    sPendingMenuPresentation = NO;
+    [controller setMenuVisible:YES];
 }
 
 + (void)installOverlay {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (![self ensureOverlayWindow]) {
-            if (sOverlayInstallAttempts < 120) {
-                sOverlayInstallAttempts++;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)),
-                               dispatch_get_main_queue(), ^{
-                    [self installOverlay];
-                });
-            } else {
-                NSLog(@"[VCam] Could not create overlay: SpringBoard window scene unavailable");
-            }
-            return;
-        }
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self installOverlay]; });
+        return;
+    }
+
+    static dispatch_once_t sceneObserver;
+    dispatch_once(&sceneObserver, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:UISceneDidActivateNotification
+                                                           object:nil
+                                                            queue:NSOperationQueue.mainQueue
+                                                       usingBlock:^(NSNotification *notification) {
+            [self installOverlay];
+        }];
+    });
+
+    if ([self ensureOverlayWindow]) {
         sOverlayInstallAttempts = 0;
-        [self presentOverlayIfReady];
+        [self presentOverlay];
+        return;
+    }
+
+    if (sOverlayRetryScheduled || sOverlayInstallAttempts >= 120) return;
+    if (++sOverlayInstallAttempts == 120) {
+        NSLog(@"[VCam] Could not create overlay: SpringBoard window scene unavailable");
+        return;
+    }
+    sOverlayRetryScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+        sOverlayRetryScheduled = NO;
+        [self installOverlay];
     });
 }
 
 + (void)showMenu {
     dispatch_async(dispatch_get_main_queue(), ^{
         sPendingMenuPresentation = YES;
-        if (![self ensureOverlayWindow]) {
-            [self installOverlay];
-            return;
-        }
-        [self presentOverlayIfReady];
+        [self installOverlay];
     });
 }
 
