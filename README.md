@@ -47,14 +47,14 @@ Smaller increments provide finer adjustments; larger increments make repositioni
 
 - The floating control can be shown or hidden from the main menu.
 - Drag the floating button to place it where it is convenient.
-- Tap the **VCam** button to open the main menu. Hold it to open the compact control panel.
+- Tap it to open the compact control panel.
 - The panel uses compact icon buttons for movement, rotation, zoom, and video playback.
 - Touches outside the visible controls pass through to the app underneath while the menu is closed.
-- The floating button is visible when SpringBoard starts. You can hide it from the main menu.
+- The floating control starts hidden, so it does not appear until you choose **Show Control**.
 
 ### Menu, orientation, and diagnostics
 
-- Hold either **Volume Up** or **Volume Down** for 3 seconds to open or close the VCam menu.
+- Press **Volume Up + Volume Down** together to open or close the VCam menu.
 - The VCam menu panel follows the device's physical portrait or landscape orientation.
 - The overlay is designed not to force the SpringBoard Home Screen to rotate.
 - **View Logs** displays runtime information such as camera-service status, media loading, video playback, and whether replacement frames are being rendered.
@@ -62,13 +62,13 @@ Smaller increments provide finer adjustments; larger increments make repositioni
 
 ## Typical workflow
 
-1. Tap the floating **VCam** button to open the menu. You can also hold either volume button for 3 seconds.
+1. Open VCam by pressing **Volume Up + Volume Down** together.
 2. Choose **Choose Photo / Video** and select one item from your library.
 3. Wait for the import or video optimization process to finish. Importing new media enables Replacement automatically.
 4. Confirm that Replacement is enabled and that the selected media is ready.
 5. Use **Settings** to choose movement and zoom increments.
-6. Drag the floating **VCam** button to a convenient position. If it is hidden, select **Show Control**.
-7. Hold the floating button to open the compact control panel and reposition, rotate, zoom, or pause/resume the media while using a compatible camera app.
+6. Select **Show Control** to display the floating button, then drag it to a convenient position.
+7. Open the compact control panel to reposition, rotate, zoom, or pause/resume the media while using a compatible camera app.
 
 Only one replacement item is selected at a time. Selecting new media replaces the previously imported item in VCam's media storage.
 

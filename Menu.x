@@ -1,135 +1,118 @@
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
+#import "vcam_shared.h"
 #import "vcam_menu.h"
 
 @interface SBVolumeHardwareButtonActions : NSObject
 - (void)volumeIncreasePressDownWithModifiers:(long long)modifiers;
 - (void)volumeDecreasePressDownWithModifiers:(long long)modifiers;
-- (void)volumeIncreasePressUp;
-- (void)volumeDecreasePressUp;
-- (void)cancelVolumePress;
 @end
 
-typedef NS_ENUM(NSUInteger, VCamVolumeKey) {
-    VCamVolumeKeyIncrease = 0,
-    VCamVolumeKeyDecrease
-};
-
-static const int64_t VCamVolumeHoldDelay = 3 * NSEC_PER_SEC;
-static BOOL sVolumeKeyDown[2];
-static NSUInteger sVolumePressGeneration[2];
-static BOOL sVolumeHoldTriggered = NO;
+static NSInteger sPendingVolumeDirection = 0;
+static CFTimeInterval sPendingVolumeTime = 0;
+static CFTimeInterval sLastMenuToggleTime = 0;
+static const CFTimeInterval VCamChordWindow = 0.16; // Only treat near-simultaneous presses as a chord.
+static const CFTimeInterval VCamToggleDebounce = 0.90;
 static NSUInteger sVolumeHookAttempts = 0;
 static BOOL sVolumeHooksInstalled = NO;
 
-static void VCamBeginVolumePress(VCamVolumeKey key) {
-    NSUInteger generation;
-    @synchronized ([VCamMenuPresenter class]) {
-        // Ignore hardware repeats while the same key is still held.
-        if (sVolumeKeyDown[key]) return;
-        sVolumeKeyDown[key] = YES;
-        generation = ++sVolumePressGeneration[key];
-    }
+static void VCamRegisterVolumeDirection(NSInteger direction) {
+    if (direction != 1 && direction != -1) return;
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, VCamVolumeHoldDelay), dispatch_get_main_queue(), ^{
-        @synchronized ([VCamMenuPresenter class]) {
-            if (!sVolumeKeyDown[key] || sVolumePressGeneration[key] != generation || sVolumeHoldTriggered) return;
-            // Two overlapping holds should toggle the menu only once.
-            sVolumeHoldTriggered = YES;
+    CFTimeInterval now = CACurrentMediaTime();
+    BOOL shouldToggle = NO;
+
+    @synchronized ([VCamMenuPresenter class]) {
+        if (sLastMenuToggleTime > 0.0 && now - sLastMenuToggleTime < VCamToggleDebounce) {
+            return;
         }
-        [VCamMenuPresenter toggleMenu];
-    });
-}
 
-static void VCamEndVolumePress(VCamVolumeKey key) {
-    @synchronized ([VCamMenuPresenter class]) {
-        sVolumeKeyDown[key] = NO;
-        if (!sVolumeKeyDown[VCamVolumeKeyIncrease] && !sVolumeKeyDown[VCamVolumeKeyDecrease]) {
-            sVolumeHoldTriggered = NO;
+        if (sPendingVolumeDirection != 0 && now - sPendingVolumeTime > VCamChordWindow) {
+            sPendingVolumeDirection = 0;
+            sPendingVolumeTime = 0;
+        }
+
+        if (sPendingVolumeDirection == 0) {
+            // Start a short chord candidate window. A single volume press is
+            // never delayed or swallowed; the original SpringBoard action
+            // still runs in the hook below.
+            sPendingVolumeDirection = direction;
+            sPendingVolumeTime = now;
+        } else if (direction == sPendingVolumeDirection) {
+            // Repeated presses of the same volume key are normal volume
+            // adjustments, not the beginning of an Up+Down chord.
+            sPendingVolumeDirection = 0;
+            sPendingVolumeTime = 0;
+        } else {
+            // The opposite key arrived within the short simultaneous-press
+            // window. Only this deliberate two-key chord toggles the menu.
+            shouldToggle = YES;
+            sPendingVolumeDirection = 0;
+            sPendingVolumeTime = 0;
+            sLastMenuToggleTime = now;
         }
     }
-}
 
-static void VCamCancelVolumePresses(void) {
-    @synchronized ([VCamMenuPresenter class]) {
-        sVolumeKeyDown[VCamVolumeKeyIncrease] = NO;
-        sVolumeKeyDown[VCamVolumeKeyDecrease] = NO;
-        sVolumeHoldTriggered = NO;
+    if (shouldToggle) {
+        NSLog(@"[VCam] Volume Up + Volume Down detected; opening menu");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [VCamMenuPresenter toggleMenu];
+        });
     }
 }
 
-%group VCamVolumeHoldHooks
+%group VCamVolumeActionHooks
 %hook SBVolumeHardwareButtonActions
 
 - (void)volumeIncreasePressDownWithModifiers:(long long)modifiers {
-    VCamBeginVolumePress(VCamVolumeKeyIncrease);
+    VCamRegisterVolumeDirection(1);
     %orig(modifiers);
 }
 
 - (void)volumeDecreasePressDownWithModifiers:(long long)modifiers {
-    VCamBeginVolumePress(VCamVolumeKeyDecrease);
+    VCamRegisterVolumeDirection(-1);
     %orig(modifiers);
 }
 
-- (void)volumeIncreasePressUp {
-    VCamEndVolumePress(VCamVolumeKeyIncrease);
-    %orig;
-}
-
-- (void)volumeDecreasePressUp {
-    VCamEndVolumePress(VCamVolumeKeyDecrease);
-    %orig;
-}
-
 %end
 %end
 
-%group VCamVolumeCancelHook
-%hook SBVolumeHardwareButtonActions
-
-- (void)cancelVolumePress {
-    VCamCancelVolumePresses();
-    %orig;
-}
-
-%end
-%end
-
-static void VCamTryInstallVolumeHoldHooks(void) {
+static void VCamTryInstallVolumeActionHooks(void) {
     if (sVolumeHooksInstalled) return;
     sVolumeHookAttempts++;
 
     Class actionsClass = objc_getClass("SBVolumeHardwareButtonActions");
-    if (actionsClass &&
-        class_getInstanceMethod(actionsClass, @selector(volumeIncreasePressDownWithModifiers:)) &&
-        class_getInstanceMethod(actionsClass, @selector(volumeDecreasePressDownWithModifiers:)) &&
-        class_getInstanceMethod(actionsClass, @selector(volumeIncreasePressUp)) &&
-        class_getInstanceMethod(actionsClass, @selector(volumeDecreasePressUp))) {
-        %init(VCamVolumeHoldHooks);
-        if (class_getInstanceMethod(actionsClass, @selector(cancelVolumePress))) {
-            %init(VCamVolumeCancelHook);
-        }
+    SEL increaseSelector = sel_registerName("volumeIncreasePressDownWithModifiers:");
+    SEL decreaseSelector = sel_registerName("volumeDecreasePressDownWithModifiers:");
+    Method increaseMethod = actionsClass ? class_getInstanceMethod(actionsClass, increaseSelector) : NULL;
+    Method decreaseMethod = actionsClass ? class_getInstanceMethod(actionsClass, decreaseSelector) : NULL;
+
+    if (actionsClass && increaseMethod && decreaseMethod) {
+        %init(VCamVolumeActionHooks);
         sVolumeHooksInstalled = YES;
-        NSLog(@"[VCam] Installed three-second volume hold hooks");
+        NSLog(@"[VCam] Installed volume chord hooks on SBVolumeHardwareButtonActions");
         return;
     }
 
     if (sVolumeHookAttempts < 120) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
-            VCamTryInstallVolumeHoldHooks();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)),
+                       dispatch_get_main_queue(), ^{
+            VCamTryInstallVolumeActionHooks();
         });
     } else {
-        NSLog(@"[VCam] Could not install volume hold hooks: press or release methods unavailable");
+        NSLog(@"[VCam] Could not install volume hooks: SBVolumeHardwareButtonActions methods unavailable");
     }
 }
 
 %ctor {
     @autoreleasepool {
         NSLog(@"[VCam] SpringBoard menu tweak loaded");
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)),
+                       dispatch_get_main_queue(), ^{
+            VCamTryInstallVolumeActionHooks();
             [VCamMenuPresenter installOverlay];
-            VCamTryInstallVolumeHoldHooks();
         });
     }
 }

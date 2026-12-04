@@ -73,7 +73,6 @@ static __weak UIWindow *sPreviousKeyWindow = nil;
 static BOOL sMenuVisible = NO;
 static BOOL sPendingMenuPresentation = NO;
 static NSUInteger sOverlayInstallAttempts = 0;
-static BOOL sOverlayRetryScheduled = NO;
 static NSString * const VCamMoveStepKey = @"MoveStep";
 static NSString * const VCamZoomStepKey = @"ZoomStep";
 static const CGFloat VCamMoveSteps[] = {0.005, 0.01, 0.02, 0.05, 0.10};
@@ -166,7 +165,6 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
 @implementation VCamMenuViewController {
     UILabel *_statusLabel;
-    NSString *_importStatusText;
     UILabel *_diagnosticLabel;
     UIButton *_toggleButton;
     UIButton *_controlVisibilityButton;
@@ -372,7 +370,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIButton *copyDiagnostics = VCamMakeButton(@"复制日志", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(copyDiagnostics));
     [_logsContainer addArrangedSubview:copyDiagnostics];
 
-    UILabel *footer = VCamMakeLabel(@"点右侧 VCam 按钮打开菜单，长按按钮打开快捷控件。也可长按任一音量键 3 秒切换菜单。",
+    UILabel *footer = VCamMakeLabel(@"同时按下音量加键和音量减键，即可打开或关闭 VCam。",
                                     [UIFont systemFontOfSize:12], [UIColor colorWithWhite:1 alpha:0.60]);
     [stack addArrangedSubview:footer];
 
@@ -407,11 +405,9 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
 - (void)setupFloatingControl {
     _floatingControl = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_floatingControl setTitle:@"VCam" forState:UIControlStateNormal];
-    [_floatingControl setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    _floatingControl.titleLabel.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
-    _floatingControl.accessibilityLabel = @"打开 VCam 菜单";
-    _floatingControl.accessibilityHint = @"长按打开快捷控件";
+    [_floatingControl setImage:[UIImage systemImageNamed:@"slider.horizontal.3"] forState:UIControlStateNormal];
+    _floatingControl.tintColor = UIColor.whiteColor;
+    _floatingControl.accessibilityLabel = @"打开画面控件";
     _floatingControl.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
     _floatingControl.layer.cornerRadius = 19.0;
     _floatingControl.layer.borderWidth = 1;
@@ -423,14 +419,14 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _floatingControl.frame = CGRectMake(UIScreen.mainScreen.bounds.size.width - 52.0,
                                         UIScreen.mainScreen.bounds.size.height * 0.68,
                                         38.0, 38.0);
-    // Make the touch entry available before any hardware gesture has fired.
-    _floatingControl.hidden = NO;
-    [_floatingControl addTarget:self action:@selector(openMainMenuFromControl) forControlEvents:UIControlEventTouchUpInside];
-    UILongPressGestureRecognizer *quickControlsPress = [[UILongPressGestureRecognizer alloc]
-        initWithTarget:self action:@selector(openQuickControlsFromControl:)];
-    quickControlsPress.minimumPressDuration = 0.65;
-    quickControlsPress.cancelsTouchesInView = YES;
-    [_floatingControl addGestureRecognizer:quickControlsPress];
+    // Keep the floating Control button hidden after startup. Users can show it
+    // explicitly from the main VCam menu using the Show Control button.
+    _floatingControl.hidden = YES;
+    [_floatingControl addTarget:self action:@selector(toggleFloatingPanel) forControlEvents:UIControlEventTouchUpInside];
+    UILongPressGestureRecognizer *openMenuPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(openMainMenuFromControl:)];
+    openMenuPress.minimumPressDuration = 0.65;
+    openMenuPress.cancelsTouchesInView = YES;
+    [_floatingControl addGestureRecognizer:openMenuPress];
     [self.view addSubview:_floatingControl];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFloatingControl:)];
@@ -530,13 +526,10 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     _floatingPanel.frame = CGRectMake(x, y, panelWidth, panelHeight);
 }
 
-- (void)openMainMenuFromControl {
-    _floatingPanel.hidden = YES;
-    [VCamMenuPresenter showMenu];
-}
-
-- (void)openQuickControlsFromControl:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state == UIGestureRecognizerStateBegan) [self toggleFloatingPanel];
+- (void)openMainMenuFromControl:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        [VCamMenuPresenter showMenu];
+    }
 }
 
 - (void)toggleFloatingPanel {
@@ -600,6 +593,11 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         _floatingControl.center = center;
         [self layoutFloatingPanel];
     }
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self setMenuVisible:YES];
 }
 
 - (void)deviceOrientationDidChange:(NSNotification *)notification {
@@ -696,7 +694,6 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         [NSString stringWithFormat:@"相机服务组件版本：%@", daemonVersion],
         heartbeatLine,
         [NSString stringWithFormat:@"BWNodeOutput 钩子状态：%@", hookState.uppercaseString],
-        [runtime[@"captureOutputSeen"] boolValue] ? @"相机回调：已收到样本" : @"相机回调：尚未收到样本",
         frameLine,
         enabledLine,
         selectionLine,
@@ -742,19 +739,13 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [self refreshStatus];
 }
 
-- (void)showImportStatus:(NSString *)status {
-    _importStatusText = [status copy];
-    [self refreshStatus];
-}
-
 - (void)refreshStatus {
     NSString *path = VCamCopySetting(VCamMediaPathKey);
     BOOL enabled = [VCamCopySetting(VCamEnabledKey) boolValue];
     if ([path isKindOfClass:[NSString class]] && path.length > 0) {
-        NSString *selection = [NSString stringWithFormat:@"已选择：%@ · %@", path.lastPathComponent, enabled ? @"已启用" : @"已停用"];
-        _statusLabel.text = _importStatusText ? [NSString stringWithFormat:@"%@\n%@", _importStatusText, selection] : selection;
+        _statusLabel.text = [NSString stringWithFormat:@"已选择：%@ · %@", path.lastPathComponent, enabled ? @"已启用" : @"已停用"];
     } else {
-        _statusLabel.text = _importStatusText ?: @"尚未选择替换素材";
+        _statusLabel.text = @"尚未选择替换素材";
     }
     [_toggleButton setTitle:(enabled ? @"关闭画面替换" : @"开启画面替换") forState:UIControlStateNormal];
     _toggleButton.backgroundColor = enabled ? [UIColor colorWithRed:0.66 green:0.25 blue:0.22 alpha:1]
@@ -823,12 +814,6 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
 - (void)finishImportAtPath:(NSString *)path mediaType:(NSString *)mediaType filename:(NSString *)filename {
     NSFileManager *fileManager = NSFileManager.defaultManager;
-    BOOL isVideo = [mediaType isEqualToString:@"video"];
-    // Update framing before publishing the new video path.
-    if (isVideo || !VCamCopySetting(VCamZoomKey)) VCamSetSetting(VCamZoomKey, @1.0);
-    if (isVideo || !VCamCopySetting(VCamOffsetXKey)) VCamSetSetting(VCamOffsetXKey, @0.0);
-    if (isVideo || !VCamCopySetting(VCamOffsetYKey)) VCamSetSetting(VCamOffsetYKey, @0.0);
-    if (isVideo || !VCamCopySetting(VCamRotationKey)) VCamSetSetting(VCamRotationKey, @0);
     VCamSetSetting(VCamMediaTypeKey, mediaType);
     VCamSetSetting(VCamVideoPausedKey, @NO);
     VCamSetSetting(VCamMediaPathKey, path);
@@ -840,10 +825,17 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         NSString *existingPath = [directory stringByAppendingPathComponent:existingName];
         [fileManager removeItemAtPath:existingPath error:nil];
     }
+    if (!VCamCopySetting(VCamZoomKey)) VCamSetSetting(VCamZoomKey, @1.0);
+    if (!VCamCopySetting(VCamOffsetXKey)) VCamSetSetting(VCamOffsetXKey, @0.0);
+    if (!VCamCopySetting(VCamOffsetYKey)) VCamSetSetting(VCamOffsetYKey, @0.0);
+    if (!VCamCopySetting(VCamRotationKey)) VCamSetSetting(VCamRotationKey, @0);
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self showImportStatus:(isVideo ? @"视频优化完成，可以用于相机预览"
-                                       : @"素材导入完成，可以用于相机预览")];
+        self->_statusLabel.text = [mediaType isEqualToString:@"video"]
+            ? @"视频优化完成，可以用于相机预览"
+            : @"素材导入完成，可以用于相机预览";
+        [self refreshStatus];
+        [self updateVideoButton];
     });
 }
 
@@ -866,7 +858,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (!videoTrack || !preset || !CMTIME_IS_NUMERIC(asset.duration) || CMTimeGetSeconds(asset.duration) <= 0.0) {
         [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self showImportStatus:@"此视频格式无法优化为相机可用的格式"];
+            self->_statusLabel.text = @"此视频格式无法优化为相机可用的格式";
+            [self refreshStatus];
         });
         return;
     }
@@ -875,7 +868,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (!session) {
         [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self showImportStatus:@"无法初始化视频优化"];
+            self->_statusLabel.text = @"无法初始化视频优化";
+            [self refreshStatus];
         });
         return;
     }
@@ -891,7 +885,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (renderWidth < 2.0 || renderHeight < 2.0) {
         [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self showImportStatus:@"视频尺寸无效"];
+            self->_statusLabel.text = @"视频尺寸无效";
+            [self refreshStatus];
         });
         return;
     }
@@ -903,7 +898,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (outputWidth < 2.0 || outputHeight < 2.0) {
         [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self showImportStatus:@"视频尺寸过小，无法优化"];
+            self->_statusLabel.text = @"视频尺寸过小，无法优化";
+            [self refreshStatus];
         });
         return;
     }
@@ -939,7 +935,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     } else {
         [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self showImportStatus:@"没有可用的兼容视频输出格式"];
+            self->_statusLabel.text = @"没有可用的兼容视频输出格式";
+            [self refreshStatus];
         });
         return;
     }
@@ -950,9 +947,9 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     session.outputFileType = selectedOutputType;
     session.shouldOptimizeForNetworkUse = NO;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self showImportStatus:([preset isEqualToString:AVAssetExportPreset1920x1080]
-                                    ? @"正在优化视频 · 1080p / 30 FPS…"
-                                    : @"正在优化视频 · 720p / 30 FPS…")];
+        self->_statusLabel.text = [preset isEqualToString:AVAssetExportPreset1920x1080]
+            ? @"正在优化视频 · 1080p / 30 FPS…"
+            : @"正在优化视频 · 720p / 30 FPS…";
     });
 
     [session exportAsynchronouslyWithCompletionHandler:^{
@@ -969,7 +966,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
             [[NSFileManager defaultManager] removeItemAtPath:outputPath error:nil];
             [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self showImportStatus:[NSString stringWithFormat:@"视频优化失败：%@", reason]];
+                self->_statusLabel.text = [NSString stringWithFormat:@"视频优化失败：%@", reason];
+                [self refreshStatus];
             });
         }
     }];
@@ -980,14 +978,14 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if ([provider hasItemConformingToTypeIdentifier:VCamMovieTypeIdentifier]) typeIdentifier = VCamMovieTypeIdentifier;
     else if ([provider hasItemConformingToTypeIdentifier:VCamImageTypeIdentifier]) typeIdentifier = VCamImageTypeIdentifier;
     if (!typeIdentifier) {
-        [self showImportStatus:@"不支持此素材类型"];
+        _statusLabel.text = @"不支持此素材类型";
         return;
     }
 
-    [self showImportStatus:@"正在导入素材…"];
+    _statusLabel.text = @"正在导入素材…";
     [provider loadFileRepresentationForTypeIdentifier:typeIdentifier completionHandler:^(NSURL *temporaryURL, NSError *error) {
         if (!temporaryURL || error) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"无法导入所选素材"]; });
+            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"无法导入所选素材"; });
             return;
         }
 
@@ -999,7 +997,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
                                 attributes:@{ NSFilePosixPermissions: @0755 }
                                      error:&directoryError];
         if (directoryError) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"无法创建共享素材文件夹"]; });
+            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"无法创建共享素材文件夹"; });
             return;
         }
 
@@ -1010,7 +1008,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         NSError *copyError = nil;
         [fileManager copyItemAtURL:temporaryURL toURL:[NSURL fileURLWithPath:destination] error:&copyError];
         if (copyError) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"无法保存所选素材"]; });
+            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"无法保存所选素材"; });
             return;
         }
 
@@ -1019,7 +1017,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         NSDictionary *attributes = [fileManager attributesOfItemAtPath:destination error:nil];
         if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
             [fileManager removeItemAtPath:destination error:nil];
-            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"所选素材不是普通文件"]; });
+            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"所选素材不是普通文件"; });
             return;
         }
 
@@ -1034,7 +1032,6 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 }
 
 - (void)toggleReplacement {
-    _importStatusText = nil;
     BOOL enabled = [VCamCopySetting(VCamEnabledKey) boolValue];
     VCamSetSetting(VCamEnabledKey, @(!enabled));
     [self refreshStatus];
@@ -1113,50 +1110,33 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 }
 
 + (UIWindowScene *)springBoardWindowScene {
-    UIWindowScene *current = sOverlayWindow.windowScene;
-    if (current && current.activationState == UISceneActivationStateForegroundActive) return current;
-
-    UIWindowScene *preferred = nil;
     Class controllerClass = objc_getClass("SBUIController");
     if (controllerClass && [controllerClass respondsToSelector:sel_registerName("sharedInstance")]) {
         id controller = ((id (*)(id, SEL))objc_msgSend)(controllerClass, sel_registerName("sharedInstance"));
         if ([controller respondsToSelector:sel_registerName("windowScene")]) {
-            id scene = ((id (*)(id, SEL))objc_msgSend)(controller, sel_registerName("windowScene"));
-            if ([scene isKindOfClass:UIWindowScene.class]) preferred = scene;
+            id springBoardScene = ((id (*)(id, SEL))objc_msgSend)(controller, sel_registerName("windowScene"));
+            if ([springBoardScene isKindOfClass:UIWindowScene.class]) return springBoardScene;
         }
     }
-    if (preferred && preferred.activationState == UISceneActivationStateForegroundActive) return preferred;
 
     UIWindowScene *fallback = nil;
     for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
-        UIWindowScene *scene = (UIWindowScene *)candidate;
-        if (scene.activationState == UISceneActivationStateForegroundActive) return scene;
-        if (!fallback || scene.activationState == UISceneActivationStateForegroundInactive) fallback = scene;
+        UIWindowScene *windowScene = (UIWindowScene *)candidate;
+        if (windowScene.activationState == UISceneActivationStateForegroundActive) return windowScene;
+        if (!fallback) fallback = windowScene;
     }
-
-    return preferred ?: UIApplication.sharedApplication.keyWindow.windowScene ?: current ?: fallback;
+    return fallback;
 }
 
 + (BOOL)ensureOverlayWindow {
+    if (sOverlayWindow && sOverlayWindow.windowScene) return YES;
+
     UIWindowScene *scene = [self springBoardWindowScene];
     if (!scene) return NO;
-    CGRect bounds = scene.coordinateSpace.bounds;
-    if (CGRectIsEmpty(bounds)) return NO;
-
-    if (sOverlayWindow) {
-        if (sOverlayWindow.windowScene != scene) {
-            if (sOverlayWindow.isKeyWindow) [sOverlayWindow resignKeyWindow];
-            sPreviousKeyWindow = nil;
-            sOverlayWindow.windowScene = scene;
-            if (sMenuVisible) sPendingMenuPresentation = YES;
-        }
-        if (!CGRectEqualToRect(sOverlayWindow.frame, bounds)) sOverlayWindow.frame = bounds;
-        return YES;
-    }
 
     VCamOverlayWindow *window = [[VCamOverlayWindow alloc] initWithWindowScene:scene];
-    window.frame = bounds;
+    window.frame = scene.coordinateSpace.bounds;
     window.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     window.windowLevel = UIWindowLevelAlert - 1.0;
     window.backgroundColor = UIColor.clearColor;
@@ -1167,65 +1147,59 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     return YES;
 }
 
-+ (void)presentOverlay {
++ (void)presentOverlayIfReady {
+    if (![self ensureOverlayWindow]) return;
+
     VCamMenuViewController *controller = (VCamMenuViewController *)sOverlayWindow.rootViewController;
     (void)controller.view;
     sOverlayWindow.hidden = NO;
 
-    // Installing or re-activating an overlay must not close an open menu.
-    if (!sPendingMenuPresentation) return;
-    sPendingMenuPresentation = NO;
-
-    if (!sOverlayWindow.isKeyWindow) {
-        for (UIWindow *candidate in sOverlayWindow.windowScene.windows) {
+    if (sPendingMenuPresentation) {
+        // Only take key-window status while the interactive VCam menu is open.
+        // Save SpringBoard's current key window so orientation and app-level
+        // event routing return to the original window when the menu closes.
+        UIWindowScene *scene = sOverlayWindow.windowScene;
+        for (UIWindow *candidate in scene.windows) {
             if (candidate != sOverlayWindow && candidate.isKeyWindow) {
                 sPreviousKeyWindow = candidate;
                 break;
             }
         }
         [sOverlayWindow makeKeyAndVisible];
+        sOverlayWindow.hidden = NO;
     }
-    [controller setMenuVisible:YES];
+
+    [controller setMenuVisible:sPendingMenuPresentation];
+    sPendingMenuPresentation = NO;
 }
 
 + (void)installOverlay {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self installOverlay]; });
-        return;
-    }
-
-    static dispatch_once_t sceneObserver;
-    dispatch_once(&sceneObserver, ^{
-        [NSNotificationCenter.defaultCenter addObserverForName:UISceneDidActivateNotification
-                                                           object:nil
-                                                            queue:NSOperationQueue.mainQueue
-                                                       usingBlock:^(NSNotification *notification) {
-            [self installOverlay];
-        }];
-    });
-
-    if ([self ensureOverlayWindow]) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self ensureOverlayWindow]) {
+            if (sOverlayInstallAttempts < 120) {
+                sOverlayInstallAttempts++;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NSEC_PER_SEC / 2)),
+                               dispatch_get_main_queue(), ^{
+                    [self installOverlay];
+                });
+            } else {
+                NSLog(@"[VCam] Could not create overlay: SpringBoard window scene unavailable");
+            }
+            return;
+        }
         sOverlayInstallAttempts = 0;
-        [self presentOverlay];
-        return;
-    }
-
-    if (sOverlayRetryScheduled || sOverlayInstallAttempts >= 120) return;
-    if (++sOverlayInstallAttempts == 120) {
-        NSLog(@"[VCam] Could not create overlay: SpringBoard window scene unavailable");
-        return;
-    }
-    sOverlayRetryScheduled = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
-        sOverlayRetryScheduled = NO;
-        [self installOverlay];
+        [self presentOverlayIfReady];
     });
 }
 
 + (void)showMenu {
     dispatch_async(dispatch_get_main_queue(), ^{
         sPendingMenuPresentation = YES;
-        [self installOverlay];
+        if (![self ensureOverlayWindow]) {
+            [self installOverlay];
+            return;
+        }
+        [self presentOverlayIfReady];
     });
 }
 

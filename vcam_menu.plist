@@ -4,12 +4,6 @@
 <dict>
   <key>Filter</key>
   <dict>
-    <key>Mode</key>
-    <string>Any</string>
-    <key>Bundles</key>
-    <array>
-      <string>com.apple.springboard</string>
-    </array>
     <key>Executables</key>
     <array>
       <string>SpringBoard</string>
