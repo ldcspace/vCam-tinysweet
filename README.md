@@ -54,7 +54,7 @@ Smaller increments provide finer adjustments; larger increments make repositioni
 
 ### Menu, orientation, and diagnostics
 
-- Press **Volume Up + Volume Down** together to open or close the VCam menu.
+- Hold either **Volume Up** or **Volume Down** for 3 seconds to open or close the VCam menu.
 - The VCam menu panel follows the device's physical portrait or landscape orientation.
 - The overlay is designed not to force the SpringBoard Home Screen to rotate.
 - **View Logs** displays runtime information such as camera-service status, media loading, video playback, and whether replacement frames are being rendered.
@@ -62,7 +62,7 @@ Smaller increments provide finer adjustments; larger increments make repositioni
 
 ## Typical workflow
 
-1. Open VCam by pressing **Volume Up + Volume Down** together.
+1. Open VCam by holding either **Volume Up** or **Volume Down** for 3 seconds.
 2. Choose **Choose Photo / Video** and select one item from your library.
 3. Wait for the import or video optimization process to finish. Importing new media enables Replacement automatically.
 4. Confirm that Replacement is enabled and that the selected media is ready.
