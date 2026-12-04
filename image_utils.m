@@ -32,7 +32,7 @@ static NSMutableOrderedSet<NSString *> *sPhotoCacheOrder = nil;
 static dispatch_queue_t sPhotoRenderQueue = nil;
 static dispatch_queue_t sMediaLoadQueue = nil;
 static BOOL sPhotoRenderPending = NO;
-static CFTimeInterval sNextPhotoRenderAt = 0.0;
+static NSMutableDictionary<NSString *, NSNumber *> *sPhotoRetryTimes = nil;
 static const size_t VCamPhotoCacheLimit = 24 * 1024 * 1024;
 static NSUInteger sRenderRevision = 0;
 static CFTimeInterval sLastRenderErrorAt = 0.0;
@@ -66,6 +66,7 @@ static void VCamEnsureState(void) {
         sLock = [[NSObject alloc] init];
         sPreparedPhotos = [NSMutableDictionary dictionary];
         sPhotoCacheOrder = [NSMutableOrderedSet orderedSet];
+        sPhotoRetryTimes = [NSMutableDictionary dictionary];
         sPhotoRenderQueue = dispatch_queue_create("com.tinysweet.vcam.photo-render", DISPATCH_QUEUE_SERIAL);
         sMediaLoadQueue = dispatch_queue_create("com.tinysweet.vcam.media-load", DISPATCH_QUEUE_SERIAL);
         sSettingsQueue = dispatch_queue_create("com.tinysweet.vcam.media-settings", DISPATCH_QUEUE_SERIAL);
@@ -102,7 +103,7 @@ static void VCamInvalidatePhotoCompositionsLocked(void) {
     sRenderRevision++;
     [sPreparedPhotos removeAllObjects];
     [sPhotoCacheOrder removeAllObjects];
-    sNextPhotoRenderAt = 0.0;
+    [sPhotoRetryTimes removeAllObjects];
 }
 
 static void VCamStopVideoFramePumpLocked(void) {
@@ -368,7 +369,11 @@ static void VCamRefreshReplacementMedia(void) {
         VCamSetRuntimeStatus(@"mediaSelectionType", observedType ?: @"unknown");
 
         if (!sEnabled) {
-            if (wasEnabled) VCamInvalidatePhotoCompositionsLocked();
+            if (wasEnabled) {
+                VCamInvalidatePhotoCompositionsLocked();
+                // Disabling and re-enabling a failed reader reopens the same clip.
+                if (sCurrentMode == VCamModeNone && sLoadedPath.length) sLoadedPath = nil;
+            }
             if (sCurrentMode == VCamModeVideo && sVideoFrameTimer) {
                 VCamStopVideoFramePumpLocked();
                 VCamSetRuntimeStatus(@"videoFramePump", @"paused-replacement-disabled");
@@ -617,7 +622,8 @@ static BOOL VCamDrawPreparedPhoto(CVPixelBufferRef target, CIImage *photo, CGRec
     size_t width = CVPixelBufferGetWidth(target);
     size_t height = CVPixelBufferGetHeight(target);
     OSType format = CVPixelBufferGetPixelFormatType(target);
-    size_t bytesPerPixel = format == kCVPixelFormatType_32BGRA ? 4 : 2;
+    // YUV preparation briefly owns an RGB scratch buffer and a YUV buffer.
+    size_t bytesPerPixel = format == kCVPixelFormatType_32BGRA ? 4 : 6;
     if (!VCamSupportsPreparedPhotoFormat(format) ||
         width > VCamPhotoCacheLimit / bytesPerPixel / height) return NO;
 
@@ -635,9 +641,10 @@ static BOOL VCamDrawPreparedPhoto(CVPixelBufferRef target, CIImage *photo, CGRec
                 [sPhotoCacheOrder removeObject:key];
                 [sPhotoCacheOrder addObject:key];
             }
-        } else if (sNextPhotoRenderAt > CACurrentMediaTime()) {
+        } else if (sPhotoRetryTimes[key].doubleValue > CACurrentMediaTime()) {
             return NO;
         } else if (!sPhotoRenderPending) {
+            [sPhotoRetryTimes removeObjectForKey:key];
             sPhotoRenderPending = YES;
             dispatch_async(sPhotoRenderQueue, ^{
                 @autoreleasepool {
@@ -662,7 +669,8 @@ static BOOL VCamDrawPreparedPhoto(CVPixelBufferRef target, CIImage *photo, CGRec
                             if (pixels && cost > 0 && cost <= VCamPhotoCacheLimit) {
                                 VCamCachePreparedPhotoLocked(key, (__bridge id)pixels, cost);
                             } else {
-                                sNextPhotoRenderAt = CACurrentMediaTime() + 3.0;
+                                if (sPhotoRetryTimes.count >= 8) [sPhotoRetryTimes removeAllObjects];
+                                sPhotoRetryTimes[key] = @(CACurrentMediaTime() + 3.0);
                                 VCamSetRuntimeStatus(@"renderError", failure ?: @"Photo output exceeds the cache budget");
                             }
                         }
