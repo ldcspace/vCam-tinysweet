@@ -165,6 +165,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
 @implementation VCamMenuViewController {
     UILabel *_statusLabel;
+    NSString *_importStatusText;
     UILabel *_diagnosticLabel;
     UIButton *_toggleButton;
     UIButton *_controlVisibilityButton;
@@ -694,6 +695,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         [NSString stringWithFormat:@"相机服务组件版本：%@", daemonVersion],
         heartbeatLine,
         [NSString stringWithFormat:@"BWNodeOutput 钩子状态：%@", hookState.uppercaseString],
+        [runtime[@"captureOutputSeen"] boolValue] ? @"相机回调：已收到样本" : @"相机回调：尚未收到样本",
         frameLine,
         enabledLine,
         selectionLine,
@@ -739,13 +741,19 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [self refreshStatus];
 }
 
+- (void)showImportStatus:(NSString *)status {
+    _importStatusText = [status copy];
+    [self refreshStatus];
+}
+
 - (void)refreshStatus {
     NSString *path = VCamCopySetting(VCamMediaPathKey);
     BOOL enabled = [VCamCopySetting(VCamEnabledKey) boolValue];
     if ([path isKindOfClass:[NSString class]] && path.length > 0) {
-        _statusLabel.text = [NSString stringWithFormat:@"已选择：%@ · %@", path.lastPathComponent, enabled ? @"已启用" : @"已停用"];
+        NSString *selection = [NSString stringWithFormat:@"已选择：%@ · %@", path.lastPathComponent, enabled ? @"已启用" : @"已停用"];
+        _statusLabel.text = _importStatusText ? [NSString stringWithFormat:@"%@\n%@", _importStatusText, selection] : selection;
     } else {
-        _statusLabel.text = @"尚未选择替换素材";
+        _statusLabel.text = _importStatusText ?: @"尚未选择替换素材";
     }
     [_toggleButton setTitle:(enabled ? @"关闭画面替换" : @"开启画面替换") forState:UIControlStateNormal];
     _toggleButton.backgroundColor = enabled ? [UIColor colorWithRed:0.66 green:0.25 blue:0.22 alpha:1]
@@ -814,6 +822,12 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
 - (void)finishImportAtPath:(NSString *)path mediaType:(NSString *)mediaType filename:(NSString *)filename {
     NSFileManager *fileManager = NSFileManager.defaultManager;
+    BOOL isVideo = [mediaType isEqualToString:@"video"];
+    // Update framing before publishing the new video path.
+    if (isVideo || !VCamCopySetting(VCamZoomKey)) VCamSetSetting(VCamZoomKey, @1.0);
+    if (isVideo || !VCamCopySetting(VCamOffsetXKey)) VCamSetSetting(VCamOffsetXKey, @0.0);
+    if (isVideo || !VCamCopySetting(VCamOffsetYKey)) VCamSetSetting(VCamOffsetYKey, @0.0);
+    if (isVideo || !VCamCopySetting(VCamRotationKey)) VCamSetSetting(VCamRotationKey, @0);
     VCamSetSetting(VCamMediaTypeKey, mediaType);
     VCamSetSetting(VCamVideoPausedKey, @NO);
     VCamSetSetting(VCamMediaPathKey, path);
@@ -825,17 +839,10 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         NSString *existingPath = [directory stringByAppendingPathComponent:existingName];
         [fileManager removeItemAtPath:existingPath error:nil];
     }
-    if (!VCamCopySetting(VCamZoomKey)) VCamSetSetting(VCamZoomKey, @1.0);
-    if (!VCamCopySetting(VCamOffsetXKey)) VCamSetSetting(VCamOffsetXKey, @0.0);
-    if (!VCamCopySetting(VCamOffsetYKey)) VCamSetSetting(VCamOffsetYKey, @0.0);
-    if (!VCamCopySetting(VCamRotationKey)) VCamSetSetting(VCamRotationKey, @0);
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        self->_statusLabel.text = [mediaType isEqualToString:@"video"]
-            ? @"视频优化完成，可以用于相机预览"
-            : @"素材导入完成，可以用于相机预览";
-        [self refreshStatus];
-        [self updateVideoButton];
+        [self showImportStatus:(isVideo ? @"视频优化完成，可以用于相机预览"
+                                       : @"素材导入完成，可以用于相机预览")];
     });
 }
 
@@ -858,8 +865,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (!videoTrack || !preset || !CMTIME_IS_NUMERIC(asset.duration) || CMTimeGetSeconds(asset.duration) <= 0.0) {
         [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"此视频格式无法优化为相机可用的格式";
-            [self refreshStatus];
+            [self showImportStatus:@"此视频格式无法优化为相机可用的格式"];
         });
         return;
     }
@@ -868,8 +874,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (!session) {
         [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"无法初始化视频优化";
-            [self refreshStatus];
+            [self showImportStatus:@"无法初始化视频优化"];
         });
         return;
     }
@@ -885,8 +890,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (renderWidth < 2.0 || renderHeight < 2.0) {
         [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"视频尺寸无效";
-            [self refreshStatus];
+            [self showImportStatus:@"视频尺寸无效"];
         });
         return;
     }
@@ -898,8 +902,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if (outputWidth < 2.0 || outputHeight < 2.0) {
         [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"视频尺寸过小，无法优化";
-            [self refreshStatus];
+            [self showImportStatus:@"视频尺寸过小，无法优化"];
         });
         return;
     }
@@ -935,8 +938,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     } else {
         [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"没有可用的兼容视频输出格式";
-            [self refreshStatus];
+            [self showImportStatus:@"没有可用的兼容视频输出格式"];
         });
         return;
     }
@@ -947,9 +949,9 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     session.outputFileType = selectedOutputType;
     session.shouldOptimizeForNetworkUse = NO;
     dispatch_async(dispatch_get_main_queue(), ^{
-        self->_statusLabel.text = [preset isEqualToString:AVAssetExportPreset1920x1080]
-            ? @"正在优化视频 · 1080p / 30 FPS…"
-            : @"正在优化视频 · 720p / 30 FPS…";
+        [self showImportStatus:([preset isEqualToString:AVAssetExportPreset1920x1080]
+                                    ? @"正在优化视频 · 1080p / 30 FPS…"
+                                    : @"正在优化视频 · 720p / 30 FPS…")];
     });
 
     [session exportAsynchronouslyWithCompletionHandler:^{
@@ -966,8 +968,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
             [[NSFileManager defaultManager] removeItemAtPath:outputPath error:nil];
             [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
             dispatch_async(dispatch_get_main_queue(), ^{
-                self->_statusLabel.text = [NSString stringWithFormat:@"视频优化失败：%@", reason];
-                [self refreshStatus];
+                [self showImportStatus:[NSString stringWithFormat:@"视频优化失败：%@", reason]];
             });
         }
     }];
@@ -978,14 +979,14 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if ([provider hasItemConformingToTypeIdentifier:VCamMovieTypeIdentifier]) typeIdentifier = VCamMovieTypeIdentifier;
     else if ([provider hasItemConformingToTypeIdentifier:VCamImageTypeIdentifier]) typeIdentifier = VCamImageTypeIdentifier;
     if (!typeIdentifier) {
-        _statusLabel.text = @"不支持此素材类型";
+        [self showImportStatus:@"不支持此素材类型"];
         return;
     }
 
-    _statusLabel.text = @"正在导入素材…";
+    [self showImportStatus:@"正在导入素材…"];
     [provider loadFileRepresentationForTypeIdentifier:typeIdentifier completionHandler:^(NSURL *temporaryURL, NSError *error) {
         if (!temporaryURL || error) {
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"无法导入所选素材"; });
+            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"无法导入所选素材"]; });
             return;
         }
 
@@ -997,7 +998,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
                                 attributes:@{ NSFilePosixPermissions: @0755 }
                                      error:&directoryError];
         if (directoryError) {
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"无法创建共享素材文件夹"; });
+            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"无法创建共享素材文件夹"]; });
             return;
         }
 
@@ -1008,7 +1009,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         NSError *copyError = nil;
         [fileManager copyItemAtURL:temporaryURL toURL:[NSURL fileURLWithPath:destination] error:&copyError];
         if (copyError) {
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"无法保存所选素材"; });
+            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"无法保存所选素材"]; });
             return;
         }
 
@@ -1017,7 +1018,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         NSDictionary *attributes = [fileManager attributesOfItemAtPath:destination error:nil];
         if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
             [fileManager removeItemAtPath:destination error:nil];
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"所选素材不是普通文件"; });
+            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"所选素材不是普通文件"]; });
             return;
         }
 
@@ -1032,6 +1033,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 }
 
 - (void)toggleReplacement {
+    _importStatusText = nil;
     BOOL enabled = [VCamCopySetting(VCamEnabledKey) boolValue];
     VCamSetSetting(VCamEnabledKey, @(!enabled));
     [self refreshStatus];

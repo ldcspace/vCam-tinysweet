@@ -1,5 +1,6 @@
 #import <CoreMedia/CoreMedia.h>
 
-// Refreshes shared settings cheaply and loads changed media asynchronously.
-void loadReplacementMedia(void);
+// Starts media observation and records capture activity without synchronous I/O.
+void VCamStartReplacementMedia(void);
+void VCamNoteCameraFrame(void);
 void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer);

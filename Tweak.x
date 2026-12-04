@@ -1,6 +1,5 @@
 #import "image_utils.h"
 #import "vcam_shared.h"
-#import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <dispatch/dispatch.h>
@@ -14,41 +13,40 @@
 %hook BWNodeOutput
 
 - (void)emitSampleBuffer:(CMSampleBufferRef)sampleBuffer {
-    unsigned int mediaType = ((unsigned int (*)(id, SEL))objc_msgSend)(self, sel_registerName("mediaType"));
-    if (mediaType != 'vide') {
+    static dispatch_once_t firstOutput;
+    dispatch_once(&firstOutput, ^{
+        VCamSetRuntimeStatus(@"captureOutputSeen", @YES);
+    });
+
+    // Some camera outputs do not report 'vide' through BWNodeOutput's
+    // mediaType property. Core Media identifies image-backed samples directly.
+    CVPixelBufferRef imageBuffer = sampleBuffer ? CMSampleBufferGetImageBuffer(sampleBuffer) : NULL;
+    CMFormatDescriptionRef format = sampleBuffer ? CMSampleBufferGetFormatDescription(sampleBuffer) : NULL;
+    if (!imageBuffer || (format && CMFormatDescriptionGetMediaType(format) != kCMMediaType_Video)) {
         %orig(sampleBuffer);
         return;
     }
 
-    static dispatch_once_t sFirstVideoBuffer;
-    dispatch_once(&sFirstVideoBuffer, ^{
-        CVPixelBufferRef firstBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-        NSString *dimensions = firstBuffer
-            ? [NSString stringWithFormat:@"%zux%zu", CVPixelBufferGetWidth(firstBuffer), CVPixelBufferGetHeight(firstBuffer)]
-            : @"unavailable";
+    OSType pixelFormat = CVPixelBufferGetPixelFormatType(imageBuffer);
+    if (pixelFormat == kCVPixelFormatType_DepthFloat16 || pixelFormat == kCVPixelFormatType_DepthFloat32 ||
+        pixelFormat == kCVPixelFormatType_DisparityFloat16 || pixelFormat == kCVPixelFormatType_DisparityFloat32) {
+        %orig(sampleBuffer);
+        return;
+    }
+
+    static dispatch_once_t firstVideoBuffer;
+    dispatch_once(&firstVideoBuffer, ^{
+        NSString *dimensions = [NSString stringWithFormat:@"%zux%zu (0x%08x)",
+            CVPixelBufferGetWidth(imageBuffer), CVPixelBufferGetHeight(imageBuffer),
+            (unsigned int)pixelFormat];
         VCamSetRuntimeStatus(@"cameraFramesSeen", @YES);
         VCamSetRuntimeStatus(@"firstCameraFrameAt", [NSDate date]);
         VCamSetRuntimeStatus(@"cameraFrameSize", dimensions);
-        NSLog(@"[VCam] first video frame reached BWNodeOutput (%@)", dimensions);
     });
 
-    CVPixelBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (!imageBuffer) {
-        %orig(sampleBuffer);
-        return;
-    }
-
     @autoreleasepool {
-        loadReplacementMedia();
-        // CIContext renders directly to CVPixelBuffer. Locking the base address
-        // is only needed for CPU byte access and can force costly synchronization
-        // on GPU-backed camera buffers, causing preview stutter.
-        @try {
-            drawReplacementOntoBuffer(imageBuffer);
-        } @catch (NSException *exception) {
-            VCamSetRuntimeStatus(@"renderError", exception.reason ?: @"Unknown render exception");
-            NSLog(@"[VCam] Failed to render replacement media: %@", exception);
-        }
+        VCamNoteCameraFrame();
+        drawReplacementOntoBuffer(imageBuffer);
     }
 
     %orig(sampleBuffer);
@@ -111,6 +109,7 @@ static void VCamTryInstallCaptureHook(void) {
 %ctor {
     @autoreleasepool {
         VCamResetRuntimeStatus();
+        VCamStartReplacementMedia();
         NSString *processName = NSProcessInfo.processInfo.processName;
         NSLog(@"[VCam] camera daemon tweak loaded in %@; CMCapture hook installation starting", processName);
         VCamTryInstallCaptureHook();

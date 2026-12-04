@@ -13,7 +13,7 @@ NSString * const VCamOffsetYKey = @"OffsetY";
 NSString * const VCamRotationKey = @"Rotation";
 NSString * const VCamZoomKey = @"Zoom";
 NSString * const VCamVideoPausedKey = @"VideoPaused";
-NSString * const VCamRuntimeVersion = @"0.1.34";
+NSString * const VCamRuntimeVersion = @"0.1.34+zh2";
 
 static NSString *VCamPreferencesDirectory(void) {
     // Keep persistent preferences outside /tmp; only the selected media is temporary.
@@ -63,6 +63,41 @@ static BOOL VCamEnsureRuntimeStatusDirectory(void) {
 static NSDictionary *VCamReadRuntimeStatusForProcess(NSString *processName) {
     NSDictionary *status = [NSDictionary dictionaryWithContentsOfFile:VCamRuntimeStatusFilePathForProcess(processName)];
     return [status isKindOfClass:[NSDictionary class]] ? status : @{};
+}
+
+static NSMutableDictionary *sRuntimeStatus;
+static BOOL sRuntimeStatusDirty;
+static BOOL sRuntimeStatusFlushScheduled;
+
+static dispatch_queue_t VCamRuntimeStatusQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attributes = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        queue = dispatch_queue_create("com.tinysweet.vcam.runtime-status", attributes);
+    });
+    return queue;
+}
+
+static BOOL VCamWriteRuntimeStatus(NSDictionary *status, NSString *processName) {
+    if (!VCamEnsureRuntimeStatusDirectory()) return NO;
+    NSString *path = VCamRuntimeStatusFilePathForProcess(processName);
+    BOOL didWrite = [status writeToFile:path atomically:YES];
+    if (didWrite) chmod(path.fileSystemRepresentation, 0644);
+    else NSLog(@"[VCam] failed to write runtime status %@", path);
+    return didWrite;
+}
+
+static void VCamScheduleRuntimeStatusFlush(void) {
+    if (!sRuntimeStatusDirty || sRuntimeStatusFlushScheduled) return;
+    sRuntimeStatusFlushScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), VCamRuntimeStatusQueue(), ^{
+        sRuntimeStatusFlushScheduled = NO;
+        if (sRuntimeStatusDirty) {
+            sRuntimeStatusDirty = !VCamWriteRuntimeStatus(sRuntimeStatus, VCamCurrentDaemonName());
+        }
+    });
 }
 
 static NSString *VCamHeartbeatName(NSString *processName) {
@@ -266,6 +301,21 @@ void VCamSetSetting(NSString *key, id value) {
     VCamPublishStringSetting(key, VCamSerializeSettingValue(key, value));
 }
 
+
+void VCamObserveMediaSettings(dispatch_queue_t queue, dispatch_block_t changed) {
+    NSArray<NSString *> *keys = @[VCamEnabledKey, VCamMediaPathKey, VCamMediaTypeKey,
+        VCamOffsetXKey, VCamOffsetYKey, VCamZoomKey, VCamRotationKey, VCamVideoPausedKey];
+    for (NSString *key in keys) {
+        int token = NOTIFY_TOKEN_INVALID;
+        uint32_t status = notify_register_dispatch(VCamSettingStateName(key).UTF8String, &token, queue, ^(int callbackToken) {
+            changed();
+        });
+        if (status != NOTIFY_STATUS_OK) {
+            NSLog(@"[VCam] Could not observe setting %@: %u", key, status);
+        }
+    }
+}
+
 NSDictionary *VCamCopyRuntimeStatus(void) {
     NSMutableDictionary *daemonStatuses = [NSMutableDictionary dictionary];
     NSDictionary *newestStatus = nil;
@@ -302,22 +352,24 @@ NSDictionary *VCamCopyRuntimeStatus(void) {
 
 void VCamSetRuntimeStatus(NSString *key, id value) {
     if (key.length == 0) return;
-    NSString *processName = VCamCurrentDaemonName();
-    NSString *path = VCamRuntimeStatusFilePathForProcess(processName);
-    @synchronized (processName) {
-        NSMutableDictionary *status = [VCamReadRuntimeStatusForProcess(processName) mutableCopy];
-        if (!status) status = [NSMutableDictionary dictionary];
-        status[@"daemonProcess"] = processName;
-        id oldValue = status[key];
-        if (value && [oldValue isEqual:value]) return;
-        if (!value && !oldValue) return;
-        if (value) status[key] = value;
-        else [status removeObjectForKey:key];
-        if (!VCamEnsureRuntimeStatusDirectory()) return;
-        BOOL didWrite = [status writeToFile:path atomically:YES];
-        if (didWrite) chmod(path.fileSystemRepresentation, 0644);
-        else NSLog(@"[VCam] failed to write runtime status %@", path);
-    }
+    NSString *statusKey = [key copy];
+    dispatch_async(VCamRuntimeStatusQueue(), ^{
+        if (!sRuntimeStatus) {
+            NSString *processName = VCamCurrentDaemonName();
+            sRuntimeStatus = [VCamReadRuntimeStatusForProcess(processName) mutableCopy];
+            sRuntimeStatus[@"daemonProcess"] = processName;
+        }
+
+        id oldValue = sRuntimeStatus[statusKey];
+        if (value && ![oldValue isEqual:value]) {
+            sRuntimeStatus[statusKey] = value;
+            sRuntimeStatusDirty = YES;
+        } else if (!value && oldValue) {
+            [sRuntimeStatus removeObjectForKey:statusKey];
+            sRuntimeStatusDirty = YES;
+        }
+        VCamScheduleRuntimeStatusFlush();
+    });
 }
 
 void VCamResetRuntimeStatus(void) {
@@ -333,14 +385,10 @@ void VCamResetRuntimeStatus(void) {
         @"mediaState": @"not-checked",
         @"replacementRendered": @NO
     };
-    NSString *path = VCamRuntimeStatusFilePathForProcess(processName);
-    @synchronized (processName) {
-        if (VCamEnsureRuntimeStatusDirectory()) {
-            BOOL didWrite = [initial writeToFile:path atomically:YES];
-            if (didWrite) chmod(path.fileSystemRepresentation, 0644);
-            else NSLog(@"[VCam] failed to reset runtime status %@", path);
-        }
-    }
+    dispatch_sync(VCamRuntimeStatusQueue(), ^{
+        sRuntimeStatus = [initial mutableCopy];
+        sRuntimeStatusDirty = !VCamWriteRuntimeStatus(sRuntimeStatus, processName);
+    });
 
     // Publish immediately, then refresh every 2 seconds. A stale state expires
     // after 8 seconds in SpringBoard, so a crashed/restarted daemon is detected.

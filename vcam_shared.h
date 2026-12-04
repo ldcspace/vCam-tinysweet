@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -16,6 +17,7 @@ FOUNDATION_EXPORT NSString * const VCamRuntimeVersion;
 FOUNDATION_EXPORT id _Nullable VCamCopySetting(NSString *key);
 FOUNDATION_EXPORT void VCamSetSetting(NSString *key, id _Nullable value);
 FOUNDATION_EXPORT NSString *VCamMediaDirectory(void);
+FOUNDATION_EXPORT void VCamObserveMediaSettings(dispatch_queue_t queue, dispatch_block_t changed);
 
 // Runtime status is published by mediaserverd through Darwin notify (cross-sandbox), with a plist as supplemental detail.
 FOUNDATION_EXPORT NSDictionary *VCamCopyRuntimeStatus(void);
