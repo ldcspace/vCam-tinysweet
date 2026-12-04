@@ -13,7 +13,7 @@ NSString * const VCamOffsetYKey = @"OffsetY";
 NSString * const VCamRotationKey = @"Rotation";
 NSString * const VCamZoomKey = @"Zoom";
 NSString * const VCamVideoPausedKey = @"VideoPaused";
-NSString * const VCamRuntimeVersion = @"0.1.34+zh2";
+NSString * const VCamRuntimeVersion = @"0.1.34+zh6";
 
 static NSString *VCamPreferencesDirectory(void) {
     // Keep persistent preferences outside /tmp; only the selected media is temporary.
@@ -332,7 +332,7 @@ NSDictionary *VCamCopyRuntimeStatus(void) {
         status[@"daemonLoaded"] = @(heartbeatCurrent);
         status[@"heartbeatTimestamp"] = @(heartbeat);
         status[@"heartbeatAgeSeconds"] = heartbeat > 0 && now >= heartbeat ? @(now - heartbeat) : @(-1);
-        if (heartbeatCurrent && ![status[@"runtimeVersion"] isEqualToString:VCamRuntimeVersion]) {
+        if (heartbeatCurrent && ![status[@"runtimeVersion"] isKindOfClass:NSString.class]) {
             status[@"runtimeVersion"] = VCamRuntimeVersion;
             status[@"daemonPID"] = @0; // heartbeat proves the injected runtime is alive; PID may be sandbox-hidden.
         }

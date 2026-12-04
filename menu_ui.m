@@ -165,6 +165,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
 @implementation VCamMenuViewController {
     UILabel *_statusLabel;
+    NSString *_importStatusText;
     UILabel *_diagnosticLabel;
     UIButton *_toggleButton;
     UIButton *_controlVisibilityButton;
@@ -370,7 +371,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     UIButton *copyDiagnostics = VCamMakeButton(@"复制日志", [UIColor colorWithWhite:1 alpha:0.12], self, @selector(copyDiagnostics));
     [_logsContainer addArrangedSubview:copyDiagnostics];
 
-    UILabel *footer = VCamMakeLabel(@"同时按下音量加键和音量减键，即可打开或关闭 VCam。",
+    UILabel *footer = VCamMakeLabel(@"长按音量加键或音量减键 3 秒，即可打开或关闭 VCam。",
                                     [UIFont systemFontOfSize:12], [UIColor colorWithWhite:1 alpha:0.60]);
     [stack addArrangedSubview:footer];
 
@@ -657,7 +658,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     NSDictionary *combined = VCamCopyRuntimeStatus();
     NSDictionary *daemonStatuses = [combined[@"daemonStatuses"] isKindOfClass:[NSDictionary class]] ? combined[@"daemonStatuses"] : @{};
     NSDictionary *mediaDaemon = [daemonStatuses[@"mediaserverd"] isKindOfClass:[NSDictionary class]] ? daemonStatuses[@"mediaserverd"] : @{};
-    BOOL mediaLoaded = [mediaDaemon[@"runtimeVersion"] isEqualToString:VCamRuntimeVersion] && [mediaDaemon[@"daemonLoaded"] boolValue];
+    BOOL mediaLoaded = [mediaDaemon[@"daemonLoaded"] boolValue];
     NSDictionary *runtime = mediaDaemon.count ? mediaDaemon : combined;
 
     NSString *processName = [runtime[@"daemonProcess"] isKindOfClass:[NSString class]] ? runtime[@"daemonProcess"] : @"mediaserverd";
@@ -689,11 +690,17 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     NSString *videoPump = [runtime[@"videoFramePump"] isKindOfClass:NSString.class] ? runtime[@"videoFramePump"] : @"not-active";
     NSString *videoFrameSize = [runtime[@"videoFrameSize"] isKindOfClass:NSString.class] ? runtime[@"videoFrameSize"] : @"waiting";
     NSString *videoPlayerError = [runtime[@"videoPlayerError"] isKindOfClass:NSString.class] ? runtime[@"videoPlayerError"] : @"";
+    id pid = runtime[@"daemonPID"];
+    NSString *processID = [pid respondsToSelector:@selector(integerValue)] && [pid integerValue] > 0 ? [pid description] : @"未知";
+    NSDate *loadedAt = [runtime[@"daemonLoadedAt"] isKindOfClass:NSDate.class] ? runtime[@"daemonLoadedAt"] : nil;
+    NSString *launchTime = loadedAt ? [NSDateFormatter localizedStringFromDate:loadedAt dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterMediumStyle] : @"未知";
     NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithArray:@[
         daemonLine,
-        [NSString stringWithFormat:@"相机服务组件版本：%@", daemonVersion],
+        [NSString stringWithFormat:@"相机服务组件版本：%@（PID %@）", daemonVersion, processID],
+        [NSString stringWithFormat:@"相机服务启动时间：%@", launchTime],
         heartbeatLine,
         [NSString stringWithFormat:@"BWNodeOutput 钩子状态：%@", hookState.uppercaseString],
+        [runtime[@"captureOutputSeen"] boolValue] ? @"相机回调：已收到样本" : @"相机回调：尚未收到样本",
         frameLine,
         enabledLine,
         selectionLine,
@@ -701,6 +708,8 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         [NSString stringWithFormat:@"视频帧读取状态：%@（%@）", videoPump.uppercaseString, videoFrameSize],
         mediaLine,
         outputLine,
+        [NSString stringWithFormat:@"渲染路径：%@", runtime[@"renderPipeline"] ?: @"等待中"],
+        [NSString stringWithFormat:@"本轮解码送帧数：%@", runtime[@"videoFramesDelivered"] ?: @"—"],
         @"相机覆盖范围：前置和后置相机的实时预览"
     ]];
     if (hookDetail.length) [lines addObject:[@"钩子详情：" stringByAppendingString:hookDetail]];
@@ -711,7 +720,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     }
 
     if (!mediaLoaded) {
-        [lines addObject:@"请在 Relaxin 中开启插件注入，然后执行用户空间重启。"];
+        [lines addObject:@"请在越狱工具中开启插件注入，然后执行用户空间重启。"];
     } else if (![hookState isEqualToString:@"installed"]) {
         [lines addObject:@"相机钩子尚未加载，请查看钩子详情。"];
     } else if (!framesSeen) {
@@ -739,13 +748,19 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     [self refreshStatus];
 }
 
+- (void)showImportStatus:(NSString *)status {
+    _importStatusText = [status copy];
+    [self refreshStatus];
+}
+
 - (void)refreshStatus {
     NSString *path = VCamCopySetting(VCamMediaPathKey);
     BOOL enabled = [VCamCopySetting(VCamEnabledKey) boolValue];
     if ([path isKindOfClass:[NSString class]] && path.length > 0) {
-        _statusLabel.text = [NSString stringWithFormat:@"已选择：%@ · %@", path.lastPathComponent, enabled ? @"已启用" : @"已停用"];
+        NSString *selection = [NSString stringWithFormat:@"已选择：%@ · %@", path.lastPathComponent, enabled ? @"已启用" : @"已停用"];
+        _statusLabel.text = _importStatusText ? [NSString stringWithFormat:@"%@\n%@", _importStatusText, selection] : selection;
     } else {
-        _statusLabel.text = @"尚未选择替换素材";
+        _statusLabel.text = _importStatusText ?: @"尚未选择替换素材";
     }
     [_toggleButton setTitle:(enabled ? @"关闭画面替换" : @"开启画面替换") forState:UIControlStateNormal];
     _toggleButton.backgroundColor = enabled ? [UIColor colorWithRed:0.66 green:0.25 blue:0.22 alpha:1]
@@ -814,6 +829,12 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 
 - (void)finishImportAtPath:(NSString *)path mediaType:(NSString *)mediaType filename:(NSString *)filename {
     NSFileManager *fileManager = NSFileManager.defaultManager;
+    BOOL isVideo = [mediaType isEqualToString:@"video"];
+    // Update framing before publishing the new video path.
+    if (isVideo || !VCamCopySetting(VCamZoomKey)) VCamSetSetting(VCamZoomKey, @1.0);
+    if (isVideo || !VCamCopySetting(VCamOffsetXKey)) VCamSetSetting(VCamOffsetXKey, @0.0);
+    if (isVideo || !VCamCopySetting(VCamOffsetYKey)) VCamSetSetting(VCamOffsetYKey, @0.0);
+    if (isVideo || !VCamCopySetting(VCamRotationKey)) VCamSetSetting(VCamRotationKey, @0);
     VCamSetSetting(VCamMediaTypeKey, mediaType);
     VCamSetSetting(VCamVideoPausedKey, @NO);
     VCamSetSetting(VCamMediaPathKey, path);
@@ -825,149 +846,58 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         NSString *existingPath = [directory stringByAppendingPathComponent:existingName];
         [fileManager removeItemAtPath:existingPath error:nil];
     }
-    if (!VCamCopySetting(VCamZoomKey)) VCamSetSetting(VCamZoomKey, @1.0);
-    if (!VCamCopySetting(VCamOffsetXKey)) VCamSetSetting(VCamOffsetXKey, @0.0);
-    if (!VCamCopySetting(VCamOffsetYKey)) VCamSetSetting(VCamOffsetYKey, @0.0);
-    if (!VCamCopySetting(VCamRotationKey)) VCamSetSetting(VCamRotationKey, @0);
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        self->_statusLabel.text = [mediaType isEqualToString:@"video"]
-            ? @"视频优化完成，可以用于相机预览"
-            : @"素材导入完成，可以用于相机预览";
-        [self refreshStatus];
-        [self updateVideoButton];
+        [self showImportStatus:(isVideo ? @"视频优化完成，可以用于相机预览"
+                                       : @"素材导入完成，可以用于相机预览")];
     });
 }
 
-- (void)optimizeVideoAtPath:(NSString *)sourcePath
-                 outputPath:(NSString *)outputPath
-                   filename:(NSString *)filename {
+- (void)optimizeVideoAtPath:(NSString *)sourcePath outputPath:(NSString *)outputPath {
     NSURL *sourceURL = [NSURL fileURLWithPath:sourcePath];
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:sourceURL options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @NO }];
-    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-    AVAssetTrack *videoTrack = tracks.firstObject;
-    NSArray<NSString *> *compatiblePresets = [AVAssetExportSession exportPresetsCompatibleWithAsset:asset];
-
-    NSString *preset = nil;
-    if ([compatiblePresets containsObject:AVAssetExportPreset1920x1080]) {
-        preset = AVAssetExportPreset1920x1080;
-    } else if ([compatiblePresets containsObject:AVAssetExportPreset1280x720]) {
-        preset = AVAssetExportPreset1280x720;
-    }
-
-    if (!videoTrack || !preset || !CMTIME_IS_NUMERIC(asset.duration) || CMTimeGetSeconds(asset.duration) <= 0.0) {
-        [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:sourceURL options:nil];
+    AVAssetExportSession *session = [[AVAssetExportSession alloc] initWithAsset:asset
+                                                                   presetName:AVAssetExportPreset1280x720];
+    NSFileManager *files = NSFileManager.defaultManager;
+    if (!session || ![asset tracksWithMediaType:AVMediaTypeVideo].count) {
+        [files removeItemAtPath:sourcePath error:nil];
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"此视频格式无法优化为相机可用的格式";
-            [self refreshStatus];
+            [self showImportStatus:@"无法把所选视频转换为相机可用的 720p 视频"];
         });
         return;
     }
 
-    AVAssetExportSession *session = [[AVAssetExportSession alloc] initWithAsset:asset presetName:preset];
-    if (!session) {
-        [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"无法初始化视频优化";
-            [self refreshStatus];
-        });
+    AVFileType fileType = [session.supportedFileTypes containsObject:AVFileTypeMPEG4] ? AVFileTypeMPEG4 :
+        ([session.supportedFileTypes containsObject:AVFileTypeQuickTimeMovie] ? AVFileTypeQuickTimeMovie : nil);
+    if (!fileType) {
+        [files removeItemAtPath:sourcePath error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"没有可用的兼容视频输出格式"]; });
         return;
     }
 
-    // Normalize rotation and cap the exported stream at 30 fps. This keeps
-    // large/high-frame-rate source clips from making mediaserverd decode and
-    // transform oversized frames on every camera callback.
-    CGRect sourceRect = CGRectApplyAffineTransform(
-        CGRectMake(0.0, 0.0, videoTrack.naturalSize.width, videoTrack.naturalSize.height),
-        videoTrack.preferredTransform);
-    CGFloat renderWidth = fabs(sourceRect.size.width);
-    CGFloat renderHeight = fabs(sourceRect.size.height);
-    if (renderWidth < 2.0 || renderHeight < 2.0) {
-        [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"视频尺寸无效";
-            [self refreshStatus];
-        });
-        return;
-    }
+    NSString *extension = [fileType isEqualToString:AVFileTypeMPEG4] ? @"mp4" : @"mov";
+    NSString *destination = [outputPath.stringByDeletingPathExtension stringByAppendingPathExtension:extension];
+    NSURL *outputURL = [NSURL fileURLWithPath:destination];
+    [files removeItemAtURL:outputURL error:nil];
 
-    CGFloat maxDimension = [preset isEqualToString:AVAssetExportPreset1920x1080] ? 1920.0 : 1280.0;
-    CGFloat downscale = MIN(1.0, maxDimension / MAX(renderWidth, renderHeight));
-    CGFloat outputWidth = floor(renderWidth * downscale / 2.0) * 2.0;
-    CGFloat outputHeight = floor(renderHeight * downscale / 2.0) * 2.0;
-    if (outputWidth < 2.0 || outputHeight < 2.0) {
-        [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"视频尺寸过小，无法优化";
-            [self refreshStatus];
-        });
-        return;
-    }
-
-    AVMutableVideoComposition *videoComposition = [AVMutableVideoComposition videoComposition];
-    videoComposition.renderSize = CGSizeMake(outputWidth, outputHeight);
-    videoComposition.frameDuration = CMTimeMake(1, 30);
-    AVMutableVideoCompositionInstruction *instruction = [AVMutableVideoCompositionInstruction videoCompositionInstruction];
-    instruction.timeRange = CMTimeRangeMake(kCMTimeZero, asset.duration);
-    AVMutableVideoCompositionLayerInstruction *layerInstruction =
-        [AVMutableVideoCompositionLayerInstruction videoCompositionLayerInstructionWithAssetTrack:videoTrack];
-    CGAffineTransform preferred = videoTrack.preferredTransform;
-    CGAffineTransform normalizedTransform = CGAffineTransformMake(
-        preferred.a * downscale,
-        preferred.b * downscale,
-        preferred.c * downscale,
-        preferred.d * downscale,
-        (preferred.tx - CGRectGetMinX(sourceRect)) * downscale,
-        (preferred.ty - CGRectGetMinY(sourceRect)) * downscale);
-    [layerInstruction setTransform:normalizedTransform atTime:kCMTimeZero];
-    instruction.layerInstructions = @[layerInstruction];
-    videoComposition.instructions = @[instruction];
-    session.videoComposition = videoComposition;
-
-    AVFileType selectedOutputType = nil;
-    if ([session.supportedFileTypes containsObject:AVFileTypeMPEG4]) {
-        selectedOutputType = AVFileTypeMPEG4;
-        outputPath = [[outputPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"mp4"];
-    } else if ([session.supportedFileTypes containsObject:AVFileTypeQuickTimeMovie]) {
-        selectedOutputType = AVFileTypeQuickTimeMovie;
-        outputPath = [[outputPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"mov"];
-        filename = outputPath.lastPathComponent;
-    } else {
-        [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self->_statusLabel.text = @"没有可用的兼容视频输出格式";
-            [self refreshStatus];
-        });
-        return;
-    }
-
-    NSURL *outputURL = [NSURL fileURLWithPath:outputPath];
-    [[NSFileManager defaultManager] removeItemAtURL:outputURL error:nil];
+    // Let the stock exporter handle track timing and orientation. The decoder
+    // applies the exported track's transform when composing camera frames.
     session.outputURL = outputURL;
-    session.outputFileType = selectedOutputType;
-    session.shouldOptimizeForNetworkUse = NO;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self->_statusLabel.text = [preset isEqualToString:AVAssetExportPreset1920x1080]
-            ? @"正在优化视频 · 1080p / 30 FPS…"
-            : @"正在优化视频 · 720p / 30 FPS…";
-    });
-
+    session.outputFileType = fileType;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"正在转换视频为 720p…"]; });
     [session exportAsynchronouslyWithCompletionHandler:^{
-        NSDictionary *outputAttributes = [[NSFileManager defaultManager] attributesOfItemAtPath:outputPath error:nil];
+        [files removeItemAtPath:sourcePath error:nil];
+        NSDictionary *attributes = [files attributesOfItemAtPath:destination error:nil];
         BOOL exported = session.status == AVAssetExportSessionStatusCompleted &&
-            [outputAttributes[NSFileType] isEqualToString:NSFileTypeRegular] &&
-            [outputAttributes[NSFileSize] unsignedLongLongValue] > 0;
-        if (exported) {
-            chmod(outputPath.fileSystemRepresentation, 0644);
-            [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
-            [self finishImportAtPath:outputPath mediaType:@"video" filename:filename];
+                        [attributes[NSFileType] isEqualToString:NSFileTypeRegular] &&
+                        [attributes[NSFileSize] unsignedLongLongValue] > 0;
+        if (exported && chmod(destination.fileSystemRepresentation, 0644) == 0) {
+            [self finishImportAtPath:destination mediaType:@"video" filename:destination.lastPathComponent];
         } else {
-            NSString *reason = session.error.localizedDescription ?: @"未知的导出错误";
-            [[NSFileManager defaultManager] removeItemAtPath:outputPath error:nil];
-            [[NSFileManager defaultManager] removeItemAtPath:sourcePath error:nil];
+            NSString *message = session.error.localizedDescription ?: @"输出视频无法读取";
+            [files removeItemAtURL:outputURL error:nil];
             dispatch_async(dispatch_get_main_queue(), ^{
-                self->_statusLabel.text = [NSString stringWithFormat:@"视频优化失败：%@", reason];
-                [self refreshStatus];
+                [self showImportStatus:[NSString stringWithFormat:@"视频转换失败：%@", message]];
             });
         }
     }];
@@ -978,14 +908,14 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
     if ([provider hasItemConformingToTypeIdentifier:VCamMovieTypeIdentifier]) typeIdentifier = VCamMovieTypeIdentifier;
     else if ([provider hasItemConformingToTypeIdentifier:VCamImageTypeIdentifier]) typeIdentifier = VCamImageTypeIdentifier;
     if (!typeIdentifier) {
-        _statusLabel.text = @"不支持此素材类型";
+        [self showImportStatus:@"不支持此素材类型"];
         return;
     }
 
-    _statusLabel.text = @"正在导入素材…";
+    [self showImportStatus:@"正在导入素材…"];
     [provider loadFileRepresentationForTypeIdentifier:typeIdentifier completionHandler:^(NSURL *temporaryURL, NSError *error) {
         if (!temporaryURL || error) {
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"无法导入所选素材"; });
+            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"无法导入所选素材"]; });
             return;
         }
 
@@ -997,7 +927,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
                                 attributes:@{ NSFilePosixPermissions: @0755 }
                                      error:&directoryError];
         if (directoryError) {
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"无法创建共享素材文件夹"; });
+            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"无法创建共享素材文件夹"]; });
             return;
         }
 
@@ -1008,7 +938,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         NSError *copyError = nil;
         [fileManager copyItemAtURL:temporaryURL toURL:[NSURL fileURLWithPath:destination] error:&copyError];
         if (copyError) {
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"无法保存所选素材"; });
+            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"无法保存所选素材"]; });
             return;
         }
 
@@ -1017,14 +947,14 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
         NSDictionary *attributes = [fileManager attributesOfItemAtPath:destination error:nil];
         if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
             [fileManager removeItemAtPath:destination error:nil];
-            dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"所选素材不是普通文件"; });
+            dispatch_async(dispatch_get_main_queue(), ^{ [self showImportStatus:@"所选素材不是普通文件"]; });
             return;
         }
 
         if ([typeIdentifier isEqualToString:VCamMovieTypeIdentifier]) {
             NSString *optimizedFilename = [[filename stringByDeletingPathExtension] stringByAppendingString:@"-optimized.mp4"];
             NSString *optimizedPath = [directory stringByAppendingPathComponent:optimizedFilename];
-            [self optimizeVideoAtPath:destination outputPath:optimizedPath filename:optimizedFilename];
+            [self optimizeVideoAtPath:destination outputPath:optimizedPath];
         } else {
             [self finishImportAtPath:destination mediaType:@"image" filename:filename];
         }
@@ -1032,6 +962,7 @@ static UILabel *VCamMakeLabel(NSString *text, UIFont *font, UIColor *color) {
 }
 
 - (void)toggleReplacement {
+    _importStatusText = nil;
     BOOL enabled = [VCamCopySetting(VCamEnabledKey) boolValue];
     VCamSetSetting(VCamEnabledKey, @(!enabled));
     [self refreshStatus];

@@ -1,5 +1,7 @@
 #import "image_utils.h"
 #import "vcam_shared.h"
+#import "VCamPhotoBuffer.h"
+#import "VCamVideoReader.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
@@ -25,12 +27,16 @@ static dispatch_once_t sLockOnce;
 static CIContext *sRenderContext = nil;
 static CGColorSpaceRef sRenderColorSpace = NULL;
 static CIImage *sReplacementImage = nil;
-static NSMutableDictionary<NSValue *, CIImage *> *sPhotoCompositions = nil;
+static NSMutableDictionary<NSString *, id> *sPreparedPhotos = nil;
+static NSMutableOrderedSet<NSString *> *sPhotoCacheOrder = nil;
+static dispatch_queue_t sPhotoRenderQueue = nil;
+static dispatch_queue_t sMediaLoadQueue = nil;
+static BOOL sPhotoRenderPending = NO;
+static CFTimeInterval sNextPhotoRenderAt = 0.0;
+static const size_t VCamPhotoCacheLimit = 24 * 1024 * 1024;
 static NSUInteger sRenderRevision = 0;
 static CFTimeInterval sLastRenderErrorAt = 0.0;
-static AVPlayer *sVideoPlayer = nil;
-static AVPlayerItemVideoOutput *sVideoOutput = nil;
-static id sVideoEndObserver = nil;
+static VCamVideoReader *sVideoReader = nil;
 static CVPixelBufferRef sCurrentVideoBuffer = NULL;
 static CGAffineTransform sVideoPreferredTransform = {1, 0, 0, 1, 0, 0};
 static VCamMode sCurrentMode = VCamModeNone;
@@ -50,9 +56,6 @@ static BOOL sHasLoggedFirstRender = NO;
 static dispatch_queue_t sVideoFrameQueue = nil;
 static dispatch_source_t sVideoFrameTimer = nil;
 static NSUInteger sVideoPumpGeneration = 0;
-static BOOL sHasLoggedFirstVideoFrame = NO;
-static CFTimeInterval sVideoWaitSince = 0.0;
-static BOOL sReportedVideoWait = NO;
 static CFTimeInterval sNextLoadRetryTime = 0.0;
 static NSUInteger sLoadFailureCount = 0;
 static CFTimeInterval sLastCameraFrameAt = 0.0;
@@ -61,7 +64,10 @@ static BOOL sVideoPlaybackPausedByUser = NO;
 static void VCamEnsureState(void) {
     dispatch_once(&sLockOnce, ^{
         sLock = [[NSObject alloc] init];
-        sPhotoCompositions = [NSMutableDictionary dictionary];
+        sPreparedPhotos = [NSMutableDictionary dictionary];
+        sPhotoCacheOrder = [NSMutableOrderedSet orderedSet];
+        sPhotoRenderQueue = dispatch_queue_create("com.tinysweet.vcam.photo-render", DISPATCH_QUEUE_SERIAL);
+        sMediaLoadQueue = dispatch_queue_create("com.tinysweet.vcam.media-load", DISPATCH_QUEUE_SERIAL);
         sSettingsQueue = dispatch_queue_create("com.tinysweet.vcam.media-settings", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_attr_t videoQueueAttributes = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
@@ -94,7 +100,9 @@ static BOOL VCamCameraIsActiveLocked(void) {
 
 static void VCamInvalidatePhotoCompositionsLocked(void) {
     sRenderRevision++;
-    [sPhotoCompositions removeAllObjects];
+    [sPreparedPhotos removeAllObjects];
+    [sPhotoCacheOrder removeAllObjects];
+    sNextPhotoRenderAt = 0.0;
 }
 
 static void VCamStopVideoFramePumpLocked(void) {
@@ -104,123 +112,109 @@ static void VCamStopVideoFramePumpLocked(void) {
     }
 }
 
-// Pull decoded frames away from BWNodeOutput's real-time camera callback.
-// The camera callback only consumes the newest cached pixel buffer; it never
-// asks AVPlayer to decode or synchronize a frame itself.
+static NSString *VCamFrameSummary(CVPixelBufferRef buffer) {
+    return [NSString stringWithFormat:@"%zux%zu (0x%08x)", CVPixelBufferGetWidth(buffer),
+            CVPixelBufferGetHeight(buffer), (unsigned int)CVPixelBufferGetPixelFormatType(buffer)];
+}
+
+// A headless asset reader and a monotonic clock deliver decoded samples
+// without involving the media service's display/player pipeline.
 static void VCamStartVideoFramePumpLocked(void) {
-    if (sVideoFrameTimer || !sVideoPlayer || !sVideoOutput || !sEnabled) return;
-    if (sVideoPlaybackPausedByUser || !VCamCameraIsActiveLocked()) return;
+    if (sVideoFrameTimer || !sVideoReader || !sEnabled ||
+        sVideoPlaybackPausedByUser || !VCamCameraIsActiveLocked()) return;
 
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, sVideoFrameQueue);
     if (!timer) return;
     sVideoFrameTimer = timer;
     NSUInteger generation = ++sVideoPumpGeneration;
-    sVideoWaitSince = CACurrentMediaTime();
-    sReportedVideoWait = NO;
+    VCamVideoReader *reader = sVideoReader;
+    __block CMSampleBufferRef pending = NULL;
+    __block CMTime firstPTS = kCMTimeInvalid;
+    __block CFTimeInterval baseTime = 0.0;
+    __block CFTimeInterval pendingAt = 0.0;
+    __block CFTimeInterval lastSampleAt = 0.0;
+    __block CFTimeInterval lastReportedAt = 0.0;
+    __block NSUInteger publishedFrames = 0;
+
     VCamSetRuntimeStatus(@"videoFramePump", @"starting");
-    dispatch_source_set_timer(timer,
-                              dispatch_time(DISPATCH_TIME_NOW, 0),
-                              NSEC_PER_SEC / 30,
-                              2 * NSEC_PER_MSEC);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 30, 2 * NSEC_PER_MSEC);
+    dispatch_source_set_cancel_handler(timer, ^{
+        if (pending) CFRelease(pending);
+    });
     dispatch_source_set_event_handler(timer, ^{
         @autoreleasepool {
-        AVPlayer *player = nil;
-        AVPlayerItemVideoOutput *output = nil;
-        BOOL needsFirstFrame = NO;
-        @synchronized (sLock) {
-            if (!sVideoFrameTimer || generation != sVideoPumpGeneration || sCurrentMode != VCamModeVideo ||
-                !sEnabled || sVideoPlaybackPausedByUser || !sVideoPlayer || !sVideoOutput) return;
-            // mediaserverd can keep the player alive after Camera is dismissed.
-            // Stop decoding while no camera frames are flowing; it will resume
-            // automatically when the camera pipeline starts calling us again.
-            if (!VCamCameraIsActiveLocked()) {
-                [sVideoPlayer pause];
-                sHasLoggedFirstVideoFrame = NO;
-                VCamStopVideoFramePumpLocked();
-                VCamSetRuntimeStatus(@"videoFramePump", @"paused-camera-idle");
-                return;
-            }
-            player = sVideoPlayer;
-            output = sVideoOutput;
-            needsFirstFrame = sCurrentVideoBuffer == NULL;
-        }
-
-        AVPlayerItem *activeItem = player.currentItem;
-        if (player.status == AVPlayerStatusFailed || activeItem.status == AVPlayerItemStatusFailed) {
-            NSString *failureDetail = activeItem.error.localizedDescription ?: player.error.localizedDescription ?: @"AVPlayer reported a playback failure";
             @synchronized (sLock) {
-                if (sVideoFrameTimer && generation == sVideoPumpGeneration && sVideoPlayer == player) {
-                    NSString *failedPath = [sLoadedPath copy];
-                    VCamStopVideoPlaybackLocked();
-                    sCurrentMode = VCamModeNone;
-                    // Keep this path marked as handled so a failing codec does not
-                    // trigger an endless reload loop on every camera frame.
-                    sLoadedPath = failedPath;
-                    VCamSetRuntimeStatus(@"videoFramePump", @"player-failed");
-                    VCamSetRuntimeStatus(@"videoPlayerError", failureDetail);
-                    VCamSetRuntimeStatus(@"mediaState", @"video-player-failed");
-                    VCamSetRuntimeStatus(@"mediaDetail", failureDetail);
-                    VCamSetRuntimeStatus(@"replacementRendered", @NO);
+                if (!sVideoFrameTimer || generation != sVideoPumpGeneration ||
+                    sCurrentMode != VCamModeVideo || !sEnabled || sVideoPlaybackPausedByUser) return;
+                if (!VCamCameraIsActiveLocked()) {
+                    VCamStopVideoFramePumpLocked();
+                    VCamSetRuntimeStatus(@"videoFramePump", @"paused-camera-idle");
+                    return;
                 }
             }
-            return;
-        }
 
-        CFTimeInterval now = CACurrentMediaTime();
-        CVPixelBufferRef nextBuffer = NULL;
-        if (activeItem.status == AVPlayerItemStatusReadyToPlay) {
-            CMTime itemTime = [output itemTimeForHostTime:now];
-            if (!CMTIME_IS_NUMERIC(itemTime)) itemTime = activeItem.currentTime;
-            if (CMTIME_IS_NUMERIC(itemTime) && [output hasNewPixelBufferForItemTime:itemTime]) {
-                nextBuffer = [output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];
+            CFTimeInterval now = CACurrentMediaTime();
+            CVPixelBufferRef next = NULL;
+            NSError *failure = nil;
+            // Deal with high-frame-rate input/catch-up without an unbounded decode burst.
+            for (NSUInteger step = 0; step < 4; step++) {
+                if (!pending) {
+                    BOOL looped = NO;
+                    pending = [reader copyNextFrame:&looped error:&failure];
+                    if (!pending) break;
+                    CMTime time = CMSampleBufferGetPresentationTimeStamp(pending);
+                    if (baseTime == 0.0 || looped) {
+                        firstPTS = time;
+                        baseTime = now + (looped && next ? reader.fallbackFrameInterval : 0.0);
+                        lastSampleAt = baseTime - reader.fallbackFrameInterval;
+                    }
+                    double elapsed = CMTIME_IS_NUMERIC(time) && CMTIME_IS_NUMERIC(firstPTS)
+                        ? CMTimeGetSeconds(CMTimeSubtract(time, firstPTS)) : NAN;
+                    pendingAt = isfinite(elapsed) && elapsed >= 0.0
+                        ? MAX(lastSampleAt, baseTime + elapsed)
+                        : lastSampleAt + reader.fallbackFrameInterval;
+                    lastSampleAt = pendingAt;
+                }
+                if (pendingAt > now + 0.002) break;
+                CVPixelBufferRef frame = CMSampleBufferGetImageBuffer(pending);
+                if (frame) {
+                    if (next) CVPixelBufferRelease(next);
+                    next = CVPixelBufferRetain(frame);
+                }
+                CFRelease(pending);
+                pending = NULL;
             }
-            CMTime currentTime = activeItem.currentTime;
-            if (!nextBuffer && needsFirstFrame && CMTIME_IS_NUMERIC(currentTime)) {
-                nextBuffer = [output copyPixelBufferForItemTime:currentTime itemTimeForDisplay:NULL];
-            }
-        }
-        if (!nextBuffer) {
+
             @synchronized (sLock) {
-                if (sVideoFrameTimer && generation == sVideoPumpGeneration && sVideoPlayer == player &&
-                    needsFirstFrame && !sReportedVideoWait &&
-                    now - sVideoWaitSince >= 2.0) {
-                    sReportedVideoWait = YES;
-                    VCamSetRuntimeStatus(@"videoFramePump", @"waiting-for-first-frame");
-                    NSString *reason = player.reasonForWaitingToPlay ?: @"no decoded image buffer yet";
-                    VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"Waiting for first decoded video frame (%@)", reason]);
+                if (sVideoFrameTimer && generation == sVideoPumpGeneration &&
+                    sVideoReader == reader && sEnabled && !sVideoPlaybackPausedByUser) {
+                    if (next) {
+                        if (sCurrentVideoBuffer) CVPixelBufferRelease(sCurrentVideoBuffer);
+                        sCurrentVideoBuffer = next;
+                        next = NULL;
+                        publishedFrames++;
+                        if (lastReportedAt == 0.0 || now - lastReportedAt >= 1.0) {
+                            VCamSetRuntimeStatus(@"videoFrameSize", VCamFrameSummary(sCurrentVideoBuffer));
+                            VCamSetRuntimeStatus(@"videoFramesDelivered", @(publishedFrames));
+                            VCamSetRuntimeStatus(@"videoFramePump", @"active");
+                            VCamSetRuntimeStatus(@"mediaState", @"loaded-video");
+                            VCamSetRuntimeStatus(@"mediaDetail", @"Reading the local video track");
+                            VCamSetRuntimeStatus(@"videoPlayerError", nil);
+                            lastReportedAt = now;
+                        }
+                    }
+                    if (failure) {
+                        VCamStopVideoPlaybackLocked();
+                        sCurrentMode = VCamModeNone;
+                        VCamSetRuntimeStatus(@"videoFramePump", @"reader-failed");
+                        VCamSetRuntimeStatus(@"videoPlayerError", failure.localizedDescription);
+                        VCamSetRuntimeStatus(@"mediaState", @"video-player-failed");
+                        VCamSetRuntimeStatus(@"mediaDetail", failure.localizedDescription);
+                        VCamSetRuntimeStatus(@"replacementRendered", @NO);
+                    }
                 }
             }
-            return;
-        }
-
-        BOOL accepted = NO;
-        @synchronized (sLock) {
-            if (sVideoFrameTimer && generation == sVideoPumpGeneration && sCurrentMode == VCamModeVideo &&
-                sEnabled && !sVideoPlaybackPausedByUser && sVideoPlayer == player && sVideoOutput == output) {
-                CVPixelBufferRef previousBuffer = sCurrentVideoBuffer;
-                sCurrentVideoBuffer = nextBuffer; // transfer the +1 reference returned by AVPlayerItemVideoOutput
-                nextBuffer = NULL;
-                if (previousBuffer) CVPixelBufferRelease(previousBuffer);
-                accepted = YES;
-            }
-        }
-        if (nextBuffer) CVPixelBufferRelease(nextBuffer);
-
-        if (accepted) {
-            @synchronized (sLock) {
-                if (sVideoFrameTimer && generation == sVideoPumpGeneration && !sHasLoggedFirstVideoFrame && sCurrentVideoBuffer) {
-                    sHasLoggedFirstVideoFrame = YES;
-                    size_t width = CVPixelBufferGetWidth(sCurrentVideoBuffer);
-                    size_t height = CVPixelBufferGetHeight(sCurrentVideoBuffer);
-                    VCamSetRuntimeStatus(@"videoFramePump", @"active");
-                    OSType pixelFormat = CVPixelBufferGetPixelFormatType(sCurrentVideoBuffer);
-                    VCamSetRuntimeStatus(@"videoFrameSize", [NSString stringWithFormat:@"%zux%zu (0x%08x)", width, height, (unsigned int)pixelFormat]);
-                    VCamSetRuntimeStatus(@"mediaState", @"loaded-video");
-                    VCamSetRuntimeStatus(@"mediaDetail", @"First video frame decoded");
-                    VCamSetRuntimeStatus(@"videoPlayerError", nil);
-                }
-            }
-        }
+            if (next) CVPixelBufferRelease(next);
         }
     });
     dispatch_resume(timer);
@@ -228,22 +222,16 @@ static void VCamStartVideoFramePumpLocked(void) {
 
 static void VCamStopVideoPlaybackLocked(void) {
     VCamStopVideoFramePumpLocked();
-    if (sVideoEndObserver) {
-        [[NSNotificationCenter defaultCenter] removeObserver:sVideoEndObserver];
-        sVideoEndObserver = nil;
-    }
-    [sVideoPlayer pause];
-    [sVideoPlayer replaceCurrentItemWithPlayerItem:nil];
-    sVideoPlayer = nil;
-    sVideoOutput = nil;
+    sVideoReader = nil;
     if (sCurrentVideoBuffer) {
         CVPixelBufferRelease(sCurrentVideoBuffer);
         sCurrentVideoBuffer = NULL;
     }
     sVideoPreferredTransform = CGAffineTransformIdentity;
-    sHasLoggedFirstVideoFrame = NO;
     sVideoPlaybackPausedByUser = NO;
     VCamSetRuntimeStatus(@"videoFramePump", @"stopped");
+    VCamSetRuntimeStatus(@"videoFramesDelivered", nil);
+    VCamSetRuntimeStatus(@"videoFrameSize", nil);
 }
 
 static BOOL VCamDecodeImage(NSString *path, UIImage **imageOut) {
@@ -255,16 +243,13 @@ static BOOL VCamDecodeImage(NSString *path, UIImage **imageOut) {
         return NO;
     }
 
-    NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(imageSource, 0, NULL));
-    NSUInteger width = [properties[(NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
-    NSUInteger height = [properties[(NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
-    NSUInteger maxDimension = MAX(width, height);
-    if (maxDimension == 0) maxDimension = 32768;
+    // The full-size photo can exceed the camera service's memory budget.
+    static const NSUInteger VCamPhotoMaxDimension = 1920;
 
     NSDictionary *options = @{
         (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
         (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
-        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(maxDimension),
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(VCamPhotoMaxDimension),
         (__bridge NSString *)kCGImageSourceShouldCache: @YES,
         (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES
     };
@@ -272,7 +257,7 @@ static BOOL VCamDecodeImage(NSString *path, UIImage **imageOut) {
     CFRelease(imageSource);
     if (!imageRef) {
         VCamSetRuntimeStatus(@"mediaState", @"image-decode-failed");
-        VCamSetRuntimeStatus(@"mediaDetail", @"ImageIO could not decode the selected photo at its original pixel dimensions");
+        VCamSetRuntimeStatus(@"mediaDetail", @"ImageIO could not decode the selected photo");
         return NO;
     }
 
@@ -283,72 +268,7 @@ static BOOL VCamDecodeImage(NSString *path, UIImage **imageOut) {
     if (imageOut) *imageOut = image;
 
     VCamSetRuntimeStatus(@"mediaState", @"loaded-image");
-    VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"Photo decoded (%zux%zu, original pixel dimensions)", decodedWidth, decodedHeight]);
-    return YES;
-}
-
-static BOOL VCamPrepareVideo(NSString *path,
-                             AVPlayer **playerOut,
-                             AVPlayerItemVideoOutput **outputOut,
-                             id *observerOut,
-                             CGAffineTransform *preferredTransformOut) {
-    if (playerOut) *playerOut = nil;
-    if (outputOut) *outputOut = nil;
-    if (observerOut) *observerOut = nil;
-    if (preferredTransformOut) *preferredTransformOut = CGAffineTransformIdentity;
-
-    NSURL *url = [NSURL fileURLWithPath:path];
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @NO }];
-    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-    AVAssetTrack *videoTrack = tracks.firstObject;
-    if (!videoTrack) {
-        VCamSetRuntimeStatus(@"mediaState", @"video-track-missing");
-        VCamSetRuntimeStatus(@"mediaDetail", @"The selected file contains no readable video track");
-        return NO;
-    }
-
-    NSDictionary *pixelAttributes = @{
-        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-        (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
-        (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES
-    };
-    AVPlayerItemVideoOutput *videoOutput = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:pixelAttributes];
-    videoOutput.suppressesPlayerRendering = YES;
-    AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
-    [item addOutput:videoOutput];
-    AVPlayer *player = [AVPlayer playerWithPlayerItem:item];
-    player.muted = YES;
-    player.volume = 0.0;
-    player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
-    player.automaticallyWaitsToMinimizeStalling = NO;
-
-    __weak AVPlayer *weakPlayer = player;
-    id endObserver = [[NSNotificationCenter defaultCenter] addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
-                                                                        object:item
-                                                                         queue:nil
-                                                                    usingBlock:^(NSNotification *notification) {
-        AVPlayer *activePlayer = weakPlayer;
-        if (!activePlayer || activePlayer.currentItem != notification.object) return;
-        [activePlayer seekToTime:kCMTimeZero
-                 toleranceBefore:kCMTimeZero
-                  toleranceAfter:kCMTimeZero
-               completionHandler:^(BOOL finished) {
-            @synchronized (sLock) {
-                if (finished && activePlayer == sVideoPlayer && sEnabled &&
-                    !sVideoPlaybackPausedByUser && VCamCameraIsActiveLocked()) {
-                    [activePlayer playImmediatelyAtRate:1.0];
-                }
-            }
-        }];
-    }];
-
-    if (playerOut) *playerOut = player;
-    if (outputOut) *outputOut = videoOutput;
-    if (observerOut) *observerOut = endObserver;
-    if (preferredTransformOut) *preferredTransformOut = videoTrack.preferredTransform;
-
-    VCamSetRuntimeStatus(@"mediaState", @"video-starting");
-    VCamSetRuntimeStatus(@"mediaDetail", @"Video opened; waiting for the first decoded frame");
+    VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"Photo decoded (%zux%zu)", decodedWidth, decodedHeight]);
     return YES;
 }
 
@@ -392,25 +312,25 @@ static BOOL VCamOpenSelectedMediaForRead(NSString *path) {
     return YES;
 }
 
-static BOOL VCamDecodeMedia(NSString *path,
-                            NSString *mediaType,
-                            UIImage **imageOut,
-                            AVPlayer **playerOut,
-                            AVPlayerItemVideoOutput **videoOutputOut,
-                            id *observerOut,
-                            CGAffineTransform *preferredTransformOut) {
-    if (imageOut) *imageOut = nil;
-    if (playerOut) *playerOut = nil;
-    if (videoOutputOut) *videoOutputOut = nil;
-    if (observerOut) *observerOut = nil;
-    if (preferredTransformOut) *preferredTransformOut = CGAffineTransformIdentity;
-
+static BOOL VCamDecodeMedia(NSString *path, NSString *mediaType,
+                            UIImage **imageOut, VCamVideoReader **videoOut) {
+    *imageOut = nil;
+    *videoOut = nil;
     if (!VCamOpenSelectedMediaForRead(path)) return NO;
 
     NSString *extension = path.pathExtension.lowercaseString;
-    NSSet *videoExtensions = [NSSet setWithArray:@[@"mp4", @"mov", @"m4v", @"3gp", @"3g2", @"avi", @"mts", @"m2ts", @"qt"]];
-    if ([mediaType isEqualToString:@"video"] || [videoExtensions containsObject:extension]) {
-        return VCamPrepareVideo(path, playerOut, videoOutputOut, observerOut, preferredTransformOut);
+    NSSet *extensions = [NSSet setWithArray:@[@"mp4", @"mov", @"m4v", @"3gp", @"3g2", @"avi", @"mts", @"m2ts", @"qt"]];
+    if ([mediaType isEqualToString:@"video"] || [extensions containsObject:extension]) {
+        NSError *error = nil;
+        *videoOut = [[VCamVideoReader alloc] initWithPath:path error:&error];
+        if (!*videoOut) {
+            VCamSetRuntimeStatus(@"videoPlayerError", error.localizedDescription ?: @"Could not open the video track");
+            VCamSetRuntimeStatus(@"mediaDetail", error.localizedDescription ?: @"Could not open the video track");
+            return NO;
+        }
+        VCamSetRuntimeStatus(@"mediaState", @"video-starting");
+        VCamSetRuntimeStatus(@"mediaDetail", @"Video opened; waiting for the first decoded frame");
+        return YES;
     }
     return VCamDecodeImage(path, imageOut);
 }
@@ -448,8 +368,8 @@ static void VCamRefreshReplacementMedia(void) {
         VCamSetRuntimeStatus(@"mediaSelectionType", observedType ?: @"unknown");
 
         if (!sEnabled) {
+            if (wasEnabled) VCamInvalidatePhotoCompositionsLocked();
             if (sCurrentMode == VCamModeVideo && sVideoFrameTimer) {
-                [sVideoPlayer pause];
                 VCamStopVideoFramePumpLocked();
                 VCamSetRuntimeStatus(@"videoFramePump", @"paused-replacement-disabled");
             }
@@ -470,7 +390,7 @@ static void VCamRefreshReplacementMedia(void) {
                 VCamSetRuntimeStatus(@"mediaState", @"loaded-image");
                 VCamSetRuntimeStatus(@"mediaDetail", @"Photo ready");
             }
-            if (sCurrentMode == VCamModeVideo && sVideoPlayer) {
+            if (sCurrentMode == VCamModeVideo && sVideoReader) {
                 if (!wasEnabled && sCurrentVideoBuffer) {
                     VCamSetRuntimeStatus(@"mediaState", @"loaded-video");
                     VCamSetRuntimeStatus(@"mediaDetail", @"Video frame available");
@@ -478,14 +398,12 @@ static void VCamRefreshReplacementMedia(void) {
                 if (videoPaused) {
                     if (!sVideoPlaybackPausedByUser) {
                         sVideoPlaybackPausedByUser = YES;
-                        [sVideoPlayer pause];
                         VCamStopVideoFramePumpLocked();
                         VCamSetRuntimeStatus(@"videoFramePump", @"paused-by-user");
                     }
                 } else {
                     sVideoPlaybackPausedByUser = NO;
                     if (VCamCameraIsActiveLocked() && !sVideoFrameTimer) {
-                        [sVideoPlayer playImmediatelyAtRate:1.0];
                         VCamStartVideoFramePumpLocked();
                     }
                 }
@@ -513,28 +431,26 @@ static void VCamRefreshReplacementMedia(void) {
         VCamSetRuntimeStatus(@"replacementRendered", @NO);
         VCamSetRuntimeStatus(@"replacementRenderedAt", nil);
         VCamSetRuntimeStatus(@"renderError", nil);
+        VCamSetRuntimeStatus(@"renderPipeline", nil);
+        VCamSetRuntimeStatus(@"videoPlayerError", nil);
         VCamSetRuntimeStatus(@"mediaState", @"loading");
         VCamSetRuntimeStatus(@"mediaDetail", @"Opening selected media in the camera service");
     }
 
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(sMediaLoadQueue, ^{
         @autoreleasepool {
+            @synchronized (sLock) {
+                if (generation != sLoadGeneration) return;
+            }
             UIImage *image = nil;
-            AVPlayer *player = nil;
-            AVPlayerItemVideoOutput *videoOutput = nil;
-            id endObserver = nil;
-            CGAffineTransform preferredTransform = CGAffineTransformIdentity;
-            BOOL success = VCamDecodeMedia(newPath, observedType, &image, &player, &videoOutput, &endObserver, &preferredTransform);
+            VCamVideoReader *reader = nil;
+            BOOL success = VCamDecodeMedia(newPath, observedType, &image, &reader);
             if (success) VCamPrepareRenderContext();
             CIImage *photo = image.CGImage ? [CIImage imageWithCGImage:image.CGImage] : nil;
             BOOL startPaused = [VCamCopySetting(VCamVideoPausedKey) boolValue];
 
             @synchronized (sLock) {
-                if (generation != sLoadGeneration) {
-                    [player pause];
-                    if (endObserver) [[NSNotificationCenter defaultCenter] removeObserver:endObserver];
-                    return;
-                }
+                if (generation != sLoadGeneration) return;
                 sIsLoading = NO;
                 if (!success) {
                     sLoadedPath = nil;
@@ -561,15 +477,12 @@ static void VCamRefreshReplacementMedia(void) {
                     sCurrentMode = VCamModeImage;
                     VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"Photo ready (%zux%zu)", CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage)]);
                 } else {
-                    sVideoPlayer = player;
-                    sVideoOutput = videoOutput;
-                    sVideoEndObserver = endObserver;
-                    sVideoPreferredTransform = preferredTransform;
+                    sVideoReader = reader;
+                    sVideoPreferredTransform = reader.preferredTransform;
                     sCurrentMode = VCamModeVideo;
                     sReplacementImage = nil;
                     sVideoPlaybackPausedByUser = startPaused;
                     if (sEnabled && !sVideoPlaybackPausedByUser && VCamCameraIsActiveLocked()) {
-                        [sVideoPlayer playImmediatelyAtRate:1.0];
                         VCamStartVideoFramePumpLocked();
                     } else if (sVideoPlaybackPausedByUser) {
                         VCamSetRuntimeStatus(@"videoFramePump", @"paused-by-user");
@@ -649,15 +562,133 @@ static CIImage *VCamComposeFrame(CIImage *source, CGRect targetRect, CGFloat off
     return [[source imageByCompositingOverImage:background] imageByCroppingToRect:targetRect];
 }
 
+static void VCamReportRenderError(NSString *message, NSUInteger revision) {
+    CFTimeInterval now = CACurrentMediaTime();
+    @synchronized (sLock) {
+        if (sRenderRevision != revision || (sLastRenderErrorAt && now - sLastRenderErrorAt < 2.0)) return;
+        sLastRenderErrorAt = now;
+        VCamSetRuntimeStatus(@"renderError", message);
+    }
+}
+
+static void VCamRecordRender(CVPixelBufferRef target, NSUInteger revision, NSString *renderer) {
+    @synchronized (sLock) {
+        if (revision != sRenderRevision || sHasLoggedFirstRender) return;
+        sHasLoggedFirstRender = YES;
+        VCamSetRuntimeStatus(@"replacementRendered", @YES);
+        VCamSetRuntimeStatus(@"replacementRenderedAt", [NSDate date]);
+        VCamSetRuntimeStatus(@"renderedFrameSize", VCamFrameSummary(target));
+        VCamSetRuntimeStatus(@"renderPipeline", renderer);
+    }
+}
+
+static size_t VCamPreparedPhotoCost(CVPixelBufferRef buffer) {
+    if (!CVPixelBufferIsPlanar(buffer)) {
+        return CVPixelBufferGetBytesPerRow(buffer) * CVPixelBufferGetHeight(buffer);
+    }
+    size_t bytes = 0;
+    for (size_t plane = 0; plane < CVPixelBufferGetPlaneCount(buffer); plane++) {
+        bytes += CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) * CVPixelBufferGetHeightOfPlane(buffer, plane);
+    }
+    return bytes;
+}
+
+static void VCamCachePreparedPhotoLocked(NSString *key, id photo, size_t cost) {
+    size_t occupied = 0;
+    for (id cached in sPreparedPhotos.objectEnumerator) {
+        occupied += VCamPreparedPhotoCost((__bridge CVPixelBufferRef)cached);
+    }
+    while (sPhotoCacheOrder.count &&
+           (sPhotoCacheOrder.count >= 3 || occupied + cost > VCamPhotoCacheLimit)) {
+        NSString *oldest = sPhotoCacheOrder.firstObject;
+        occupied -= VCamPreparedPhotoCost((__bridge CVPixelBufferRef)sPreparedPhotos[oldest]);
+        [sPreparedPhotos removeObjectForKey:oldest];
+        [sPhotoCacheOrder removeObjectAtIndex:0];
+    }
+    sPreparedPhotos[key] = photo;
+    [sPhotoCacheOrder addObject:key];
+}
+
+// Return YES if this format uses the prepared path, including while it warms up.
+// The worker never retains the camera's borrowed target buffer.
+static BOOL VCamDrawPreparedPhoto(CVPixelBufferRef target, CIImage *photo, CGRect bounds,
+                                  CGFloat offsetX, CGFloat offsetY, CGFloat zoom,
+                                  NSInteger rotation, NSUInteger revision) {
+    size_t width = CVPixelBufferGetWidth(target);
+    size_t height = CVPixelBufferGetHeight(target);
+    OSType format = CVPixelBufferGetPixelFormatType(target);
+    size_t bytesPerPixel = format == kCVPixelFormatType_32BGRA ? 4 : 2;
+    if (!VCamSupportsPreparedPhotoFormat(format) ||
+        width > VCamPhotoCacheLimit / bytesPerPixel / height) return NO;
+
+    CFTypeRef matrixValue = CVBufferGetAttachment(target, kCVImageBufferYCbCrMatrixKey, NULL);
+    NSString *matrix = matrixValue && CFGetTypeID(matrixValue) == CFStringGetTypeID()
+        ? (__bridge NSString *)matrixValue : nil;
+    NSString *key = [NSString stringWithFormat:@"%zux%zu-%x-%@", width, height, (unsigned int)format, matrix ?: @""];
+    __attribute__((objc_precise_lifetime)) id prepared = nil;
+
+    @synchronized (sLock) {
+        if (revision != sRenderRevision || !sEnabled || sCurrentMode != VCamModeImage) return YES;
+        prepared = sPreparedPhotos[key];
+        if (prepared) {
+            if (![sPhotoCacheOrder.lastObject isEqualToString:key]) {
+                [sPhotoCacheOrder removeObject:key];
+                [sPhotoCacheOrder addObject:key];
+            }
+        } else if (sNextPhotoRenderAt > CACurrentMediaTime()) {
+            return NO;
+        } else if (!sPhotoRenderPending) {
+            sPhotoRenderPending = YES;
+            dispatch_async(sPhotoRenderQueue, ^{
+                @autoreleasepool {
+                    NSString *failure = nil;
+                    CVPixelBufferRef pixels = NULL;
+                    @try {
+                        CIImage *composition = VCamComposeFrame(photo, bounds, offsetX, offsetY, zoom, rotation);
+                        NSError *error = nil;
+                        if (composition) {
+                            pixels = VCamCreatePreparedPhotoBuffer(sRenderContext, composition, width, height,
+                                                                  format, sRenderColorSpace, matrix, &error);
+                        }
+                        if (!pixels) failure = error.localizedDescription ?: @"Could not prepare photo pixels";
+                    } @catch (NSException *exception) {
+                        failure = exception.reason ?: @"Photo preparation failed";
+                    }
+
+                    @synchronized (sLock) {
+                        sPhotoRenderPending = NO;
+                        if (revision == sRenderRevision) {
+                            size_t cost = pixels ? VCamPreparedPhotoCost(pixels) : 0;
+                            if (pixels && cost > 0 && cost <= VCamPhotoCacheLimit) {
+                                VCamCachePreparedPhotoLocked(key, (__bridge id)pixels, cost);
+                            } else {
+                                sNextPhotoRenderAt = CACurrentMediaTime() + 3.0;
+                                VCamSetRuntimeStatus(@"renderError", failure ?: @"Photo output exceeds the cache budget");
+                            }
+                        }
+                    }
+                    if (pixels) CVPixelBufferRelease(pixels);
+                }
+            });
+        }
+    }
+
+    if (!prepared) return YES;
+    if (VCamCopyPreparedPhotoPixels((__bridge CVPixelBufferRef)prepared, target)) {
+        VCamRecordRender(target, revision, @"prepared-photo-copy");
+        return YES;
+    }
+    VCamReportRenderError([@"Photo buffer copy unavailable: " stringByAppendingString:VCamFrameSummary(target)], revision);
+    return NO;
+}
+
 void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
     if (!targetBuffer) return;
     size_t width = CVPixelBufferGetWidth(targetBuffer);
     size_t height = CVPixelBufferGetHeight(targetBuffer);
     if (!width || !height) return;
-    CGRect targetRect = CGRectMake(0, 0, width, height);
-    NSValue *sizeKey = nil;
+    CGRect bounds = CGRectMake(0, 0, width, height);
     CIImage *photo = nil;
-    CIImage *composition = nil;
     CVPixelBufferRef videoBuffer = NULL;
     CGAffineTransform videoTransform = CGAffineTransformIdentity;
     CGFloat offsetX = 0.0, offsetY = 0.0, zoom = 1.0;
@@ -665,11 +696,9 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
     NSUInteger revision = 0;
 
     @synchronized (sLock) {
-        if (!sEnabled || sCurrentMode == VCamModeNone) return;
+        if (!sEnabled || sCurrentMode == VCamModeNone || !sRenderContext) return;
         if (sCurrentMode == VCamModeImage) {
             photo = sReplacementImage;
-            sizeKey = [NSValue valueWithCGSize:targetRect.size];
-            composition = sPhotoCompositions[sizeKey];
         } else if (sCurrentVideoBuffer) {
             videoBuffer = CVPixelBufferRetain(sCurrentVideoBuffer);
             videoTransform = sVideoPreferredTransform;
@@ -682,49 +711,20 @@ void drawReplacementOntoBuffer(CVPixelBufferRef targetBuffer) {
     }
 
     @try {
-        if (!composition) {
-            CIImage *source = photo;
-            if (videoBuffer) {
-                source = [CIImage imageWithCVPixelBuffer:videoBuffer];
-                if (!CGAffineTransformIsIdentity(videoTransform)) {
-                    source = [source imageByApplyingTransform:videoTransform];
-                }
-            }
-            if (!source) return;
-            composition = VCamComposeFrame(source, targetRect, offsetX, offsetY, zoom, rotation);
-            if (!composition) return;
-            if (photo) {
-                // Reuse static photo pixels across preview and recording frames.
-                composition = [composition imageByInsertingIntermediate:YES];
-                @synchronized (sLock) {
-                    if (revision == sRenderRevision) {
-                        if (sPhotoCompositions.count >= 3) [sPhotoCompositions removeAllObjects];
-                        sPhotoCompositions[sizeKey] = composition;
-                    }
-                }
-            }
+        if (photo && VCamDrawPreparedPhoto(targetBuffer, photo, bounds, offsetX, offsetY, zoom, rotation, revision)) return;
+        CIImage *source = photo;
+        if (videoBuffer) {
+            source = [CIImage imageWithCVPixelBuffer:videoBuffer];
+            if (!CGAffineTransformIsIdentity(videoTransform)) source = [source imageByApplyingTransform:videoTransform];
         }
-
-        [sRenderContext render:composition toCVPixelBuffer:targetBuffer bounds:targetRect colorSpace:sRenderColorSpace];
-        @synchronized (sLock) {
-            if (revision == sRenderRevision && !sHasLoggedFirstRender) {
-                sHasLoggedFirstRender = YES;
-                VCamSetRuntimeStatus(@"replacementRendered", @YES);
-                VCamSetRuntimeStatus(@"replacementRenderedAt", [NSDate date]);
-                VCamSetRuntimeStatus(@"renderedFrameSize", [NSString stringWithFormat:@"%zux%zu (0x%08x)",
-                    width, height, (unsigned int)CVPixelBufferGetPixelFormatType(targetBuffer)]);
-            }
-        }
+        if (!source) return;
+        CIImage *composition = VCamComposeFrame(source, bounds, offsetX, offsetY, zoom, rotation);
+        if (!composition) return;
+        [sRenderContext render:composition toCVPixelBuffer:targetBuffer bounds:bounds colorSpace:sRenderColorSpace];
+        VCamRecordRender(targetBuffer, revision, photo ? @"photo-ci-fallback" : @"asset-reader-video");
     } @catch (NSException *exception) {
-        CFTimeInterval now = CACurrentMediaTime();
-        @synchronized (sLock) {
-            if (now - sLastRenderErrorAt >= 2.0 || sLastRenderErrorAt == 0.0) {
-                sLastRenderErrorAt = now;
-                VCamSetRuntimeStatus(@"renderError", [NSString stringWithFormat:@"%zux%zu (0x%08x): %@",
-                    width, height, (unsigned int)CVPixelBufferGetPixelFormatType(targetBuffer),
-                    exception.reason ?: @"Unknown render exception"]);
-            }
-        }
+        VCamReportRenderError([NSString stringWithFormat:@"%@: %@", VCamFrameSummary(targetBuffer),
+                                exception.reason ?: @"Unknown render exception"], revision);
     } @finally {
         if (videoBuffer) CVPixelBufferRelease(videoBuffer);
     }
